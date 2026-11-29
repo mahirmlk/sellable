@@ -5,7 +5,7 @@ WORKDIR /app
 COPY services/ services/
 COPY agents/ agents/
 COPY infra/seed/ infra/seed/
-COPY pyproject.toml .
+COPY pyproject.toml README.md ./
 COPY requirements/ requirements/
 
 RUN python -m pip install --no-cache-dir --require-hashes -r requirements/runtime.txt && \
