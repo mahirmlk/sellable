@@ -434,6 +434,37 @@ def test_protocol_dispatch_binds_mcp_order_to_context_agent(
     ) is None
 
 
+
+def test_commerce_context_trusts_only_hmac_agent_identity() -> None:
+    from sellable.auth import AgentApiKey
+    from sellable.main import _commerce_ctx
+
+    common = {
+        "merchant_id": "mrc_context_test",
+        "buyer_agent_id": "agent_context_test",
+    }
+    hmac_ctx = _commerce_ctx(
+        api_key=AgentApiKey(key_id="hmac:test", auth_method="hmac", **common),
+        trace_id="trc_context_hmac",
+        protocol="mcp",
+        session_id=None,
+        delegation_id=None,
+        customer_id=None,
+    )
+    legacy_ctx = _commerce_ctx(
+        api_key=AgentApiKey(key_id="agent:test", auth_method="agent-key", **common),
+        trace_id="trc_context_legacy",
+        protocol="mcp",
+        session_id=None,
+        delegation_id=None,
+        customer_id=None,
+    )
+
+    assert hmac_ctx.agent_id == legacy_ctx.agent_id == "agent_context_test"
+    assert hmac_ctx.authenticated_agent_id == "agent_context_test"
+    assert legacy_ctx.authenticated_agent_id is None
+
+
 # --- Outbox (§27) --------------------------------------------------------------
 
 
