@@ -493,7 +493,14 @@ class PaymentService:
         # a later corrected event for the same payment, while identical
         # redeliveries still collapse to one ledger row.
         amount_token = payment.get("amount")
-        currency_token = payment.get("currency") or link_entity.get("currency") or ""
+        raw_currency = (
+            payment["currency"]
+            if "currency" in payment
+            else link_entity.get("currency")
+        )
+        currency_token = json.dumps(
+            raw_currency, sort_keys=True, separators=(",", ":")
+        )
         delivery_key = (
             f"{event_name}:{provider_payment_id or link_id or local_order_id}"
             f":{amount_token}:{currency_token}"
@@ -554,7 +561,9 @@ class PaymentService:
                 )
                 return attempt
             provider_currency = (
-                payment.get("currency") or link_entity.get("currency")
+                payment["currency"]
+                if "currency" in payment
+                else link_entity.get("currency")
             )
             if (
                 not isinstance(provider_currency, str)
