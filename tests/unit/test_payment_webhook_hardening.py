@@ -523,6 +523,53 @@ def test_corrected_currency_event_is_not_deduplicated_after_mismatch(
     assert actions.count("webhook.reconciled") == 1
 
 
+
+def test_fractional_wrong_currency_does_not_block_corrected_capture(
+    commerce_core: CommerceCore,
+) -> None:
+    order, payments = start_paid_flow(
+        commerce_core,
+        "trc_h_currency_amount_correction",
+        "idem_hardening_cur_amount_correction",
+    )
+    invalid = link_paid(
+        order.order_id,
+        payment_id="pay_cur_amount_correction_01",
+        amount=ORDER_TOTAL,
+    )
+    invalid_entity = invalid["payload"]["payment"]["entity"]
+    invalid_entity["amount"] = ORDER_TOTAL + 0.75
+    invalid_entity["currency"] = "USD"
+    invalid_body, invalid_signature = signed(invalid)
+
+    rejected = payments.handle_webhook(invalid_body, invalid_signature)
+    assert rejected.status is PaymentStatus.PAYMENT_PENDING
+    assert commerce_core.get_order(order.order_id).status is OrderStatus.PAYMENT_PENDING
+    assert "webhook.amount_mismatch" in ledger_actions(commerce_core, order.trace_id)
+
+    corrected = {
+        **invalid,
+        "payload": {
+            **invalid["payload"],
+            "payment": {
+                "entity": {
+                    **invalid_entity,
+                    "amount": ORDER_TOTAL,
+                    "currency": "INR",
+                }
+            },
+        },
+    }
+    corrected_body, corrected_signature = signed(corrected)
+    settled = payments.handle_webhook(corrected_body, corrected_signature)
+
+    assert settled.status is PaymentStatus.CAPTURED
+    assert commerce_core.get_order(order.order_id).status is OrderStatus.PAID
+    replay = payments.handle_webhook(corrected_body, corrected_signature)
+    assert replay.status is PaymentStatus.CAPTURED
+    assert ledger_actions(commerce_core, order.trace_id).count("webhook.reconciled") == 1
+
+
 # ---------------------------------------------------------------------------
 # H1: pre-existing live link is reused, never re-minted
 # ---------------------------------------------------------------------------
