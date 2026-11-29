@@ -1304,9 +1304,6 @@ def commerce_order_create(
         checkout_id=str(body["checkout_id"]), intent=intent,
         idempotency_key=str(body["idempotency_key"]),
         delegation_id=body.get("delegation_id"),
-        authenticated_agent_id=(
-            ctx.agent_id if _api_key.auth_method == "hmac" else None
-        ),
     )
 
 
