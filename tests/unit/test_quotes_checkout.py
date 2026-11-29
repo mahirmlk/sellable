@@ -398,6 +398,9 @@ def test_checkout_rejects_accepted_quote_after_cart_changes(
         commerce_core.negotiate_quote(quote.quote_id, 65_000, trace_id=trace_id)
         == QuoteNegotiationOutcome.ACCEPTED
     )
+    commerce_core.quote_service.accept(
+        quote.quote_id, commerce_core.merchant_scope
+    )
 
     commerce_core.cart_set_quantity(
         cart.cart_id,
