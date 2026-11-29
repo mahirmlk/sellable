@@ -18,6 +18,7 @@ class ProtocolContext:
     protocol: str = "rest"
     trace_id: str = ""
     agent_id: str | None = None
+    authenticated_agent_id: str | None = None
     session_id: str | None = None
     delegation_id: str | None = None
     customer_id: str | None = None
@@ -301,7 +302,7 @@ def create_order(
             trace_id=ctx.trace_id,
             # ProtocolContext is populated from the authenticated key by the
             # transport. Never trust an agent identity carried in the intent.
-            authenticated_agent_id=ctx.agent_id,
+            authenticated_agent_id=ctx.authenticated_agent_id,
         )
     except Exception as error:
         raise ProtocolError(409, "ORDER_REFUSED", str(error)) from error
