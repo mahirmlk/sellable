@@ -171,6 +171,7 @@ def payment_link_paid_with_amount(
                 "entity": {
                     "id": payment_id,
                     "amount": amount_paise,
+                    "currency": "INR",
                     "status": "captured",
                 }
             },
