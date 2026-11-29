@@ -418,7 +418,12 @@ def test_protocol_dispatch_binds_mcp_order_to_context_agent(
         create_order(
             commerce_core,
             None,
-            ProtocolContext(protocol="mcp", trace_id=trace_id, agent_id="presenting_agent"),
+            ProtocolContext(
+                protocol="mcp",
+                trace_id=trace_id,
+                agent_id="presenting_agent",
+                authenticated_agent_id="presenting_agent",
+            ),
             checkout_id=authorized.checkout_id,
             intent=_intent().model_copy(update={"buyer_agent_id": "spoofed_agent"}),
             idempotency_key=key,
