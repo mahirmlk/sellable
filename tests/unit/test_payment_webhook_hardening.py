@@ -1489,3 +1489,90 @@ def test_cancel_provider_link_before_abort(core_and_engine) -> None:
     )
     assert payments.cancel_provider_link(unlinkable.order_id, commerce=core) is False
 
+# Razorpay also sends refund events for automatic reversals of uncaptured payments.
+def _uncaptured_auto_refund_payload(
+    *, payment_id: str, provider_order_id: str | None
+) -> dict[str, object]:
+    payment_entity: dict[str, object] = {
+        "id": payment_id,
+        "entity": "payment",
+        "captured": False,
+        "status": "authorized",
+    }
+    if provider_order_id is not None:
+        payment_entity["order_id"] = provider_order_id
+    return {
+        "event": "refund.created",
+        "payload": {
+            "refund": {
+                "entity": {
+                    "id": "rfnd_auto_uncaptured_01",
+                    "entity": "refund",
+                    "amount": 50_000,
+                    "currency": "INR",
+                    "payment_id": payment_id,
+                    "status": "processed",
+                }
+            },
+            "payment": {"entity": payment_entity},
+        },
+    }
+
+
+def test_uncaptured_auto_refund_is_acknowledged_without_local_refund(
+    core_and_engine,
+) -> None:
+    core, engine = core_and_engine
+    refunds, _client = refund_service_for(core, engine)
+    body, signature = signed(
+        _uncaptured_auto_refund_payload(
+            payment_id="pay_auto_uncaptured_01",
+            provider_order_id="order_unknown_to_sellable",
+        )
+    )
+
+    result = refunds.handle_webhook(
+        body,
+        signature,
+        event_id="evt_auto_uncaptured_01",
+        core_for_merchant=lambda _merchant_id: pytest.fail(
+            "an uncaptured auto-refund must not resolve or mutate a merchant order"
+        ),
+    )
+
+    assert result["status"] == "ignored"
+    assert result["reason"] == "auto_refund_for_uncaptured_payment"
+    assert (
+        RefundRepository(engine).for_provider_refund_id("rfnd_auto_uncaptured_01")
+        is None
+    )
+
+
+def test_uncaptured_auto_refund_conflicting_with_paid_order_stays_retryable_409(
+    core_and_engine,
+) -> None:
+    core, engine = core_and_engine
+    order = settle_paid(core, "trc_h_auto_refund_conflict", "idem_hardening_auto_refund_conflict")
+    refunds, _client = refund_service_for(core, engine)
+    payment_id = core.ledger.last_provider_ref(order.trace_id, action="order.paid")
+    assert payment_id is not None and order.provider_order_id is not None
+    body, signature = signed(
+        _uncaptured_auto_refund_payload(
+            payment_id=payment_id,
+            provider_order_id=order.provider_order_id,
+        )
+    )
+
+    with pytest.raises(UnexpectedOrderStateError, match="contradicts a locally captured order"):
+        refunds.handle_webhook(
+            body,
+            signature,
+            event_id="evt_auto_uncaptured_conflict",
+            core_for_merchant=lambda _merchant_id: core,
+        )
+
+    assert core.get_order(order.order_id).status is OrderStatus.PAID
+    assert (
+        RefundRepository(engine).for_provider_refund_id("rfnd_auto_uncaptured_01")
+        is None
+    )
