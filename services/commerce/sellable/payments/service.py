@@ -252,37 +252,57 @@ class PaymentService:
                 return False
 
             finder = getattr(self.rail, "find_payment_link", None)
-            if not callable(finder):
-                return False
-            provider_link = self.provider_breaker.call(
-                finder, order, include_terminal=True
+            provider_link = (
+                self.provider_breaker.call(finder, order, include_terminal=True)
+                if callable(finder)
+                else None
             )
-            if provider_link is not None:
+            if provider_link is None:
+                if order.provider_link_id:
+                    # The provider's reference search can miss an existing link.
+                    # A locally recorded ID is stronger evidence: cancel it
+                    # directly and require the adapter's terminal-state check.
+                    provider_link_id = order.provider_link_id
+                    self.provider_breaker.call(
+                        self.rail.cancel_payment_link, provider_link_id
+                    )
+                    status = "cancelled"
+                elif not callable(finder):
+                    # Without a lookup or recorded ID, absence cannot be proved.
+                    return False
+                else:
+                    provider_link_id = None
+                    status = "absent"
+            else:
                 if (
                     order.provider_link_id
                     and order.provider_link_id != provider_link.provider_link_id
                 ):
                     return False
-
+                provider_link_id = provider_link.provider_link_id
                 status = str(provider_link.status).lower()
                 if status in {"paid", "partially_paid"}:
                     # Let the verified payment webhook reconcile the order.
                     return False
                 if status not in {"cancelled", "expired"}:
                     self.provider_breaker.call(
-                        self.rail.cancel_payment_link, provider_link.provider_link_id
+                        self.rail.cancel_payment_link, provider_link_id
                     )
+                    # RazorpayAdapter returns only after checking matching ID
+                    # and a terminal provider status.
+                    status = "cancelled"
 
+            if provider_link_id:
                 self._record(
                     core=core,
                     trace_id=order.trace_id,
                     action="payment.link_cancelled",
                     inputs={"order_id": order_id},
                     output={
-                        "provider_link_id": provider_link.provider_link_id,
+                        "provider_link_id": provider_link_id,
                         "provider_status": status,
                     },
-                    provider_ref=provider_link.provider_link_id,
+                    provider_ref=provider_link_id,
                     explanation=(
                         "Confirmed the provider payment link cannot be paid before "
                         "releasing the order's inventory reservation."
