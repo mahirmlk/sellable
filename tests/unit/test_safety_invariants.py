@@ -147,6 +147,7 @@ def payment_captured_via_internal_order_payload(
                     "order_id": "order_razorpay_test_01",
                     "status": "captured",
                     "amount": 69_900,
+                    "currency": "INR",
                 }
             }
         },
