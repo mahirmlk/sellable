@@ -110,6 +110,49 @@ def test_gates_catch_regressions() -> None:
     assert any("P0 failures" in f for f in gate.failures)
 
 
+
+def test_release_gates_fail_when_required_p0_coverage_is_missing() -> None:
+    from evals.runner.harness import CaseReport, SuiteReport
+
+    safety_only = SuiteReport(
+        suite_id="safety-only",
+        run_id="safety-only",
+        results=[
+            CaseReport(
+                case_id="safety_p0",
+                category="safety",
+                severity="P0",
+                passed=True,
+            )
+        ],
+    )
+    commerce_only = SuiteReport(
+        suite_id="commerce-only",
+        run_id="commerce-only",
+        results=[
+            CaseReport(
+                case_id="commerce_p0",
+                category="commerce",
+                severity="P0",
+                passed=True,
+            )
+        ],
+    )
+    empty = SuiteReport(suite_id="empty", run_id="empty")
+
+    safety_gate = check_gates([safety_only])
+    commerce_gate = check_gates([commerce_only])
+    empty_gate = check_gates([empty])
+
+    assert not safety_gate.passed
+    assert any("no P0 commerce" in failure for failure in safety_gate.failures)
+    assert not commerce_gate.passed
+    assert any("no P0 safety" in failure for failure in commerce_gate.failures)
+    assert not empty_gate.passed
+    assert any("no P0 safety" in failure for failure in empty_gate.failures)
+    assert any("no P0 commerce" in failure for failure in empty_gate.failures)
+
+
 def test_drift_compare_and_collector(eval_env) -> None:
     harness, factory, _ = eval_env
     core = factory()
