@@ -17,6 +17,8 @@ os.environ.update(
         "DATABASE_URL": f"sqlite+pysqlite:///{_TEST_DATABASE.as_posix()}",
         "PAYMENT_PROVIDER": "simulated",
         "LLM_PROVIDER": "mock",
+        "LLM_TEMPERATURE": "0",
+        "SMTP_PORT": "587",
         "SELLABLE_MAINTENANCE_WORKER": "0",
     }
 )
@@ -40,13 +42,11 @@ for _name in (
     "SELLABLE_ACP_ENABLED",
     "LLM_API_KEY",
     "LLM_MODEL",
-    "LLM_TEMPERATURE",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "OPENROUTER_API_KEY",
     "GOOGLE_API_KEY",
     "SMTP_HOST",
-    "SMTP_PORT",
     "SMTP_FROM",
     "SMTP_RECIPIENTS",
     "ZROK_ENABLE_TOKEN",
