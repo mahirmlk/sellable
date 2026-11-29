@@ -137,7 +137,7 @@ The highest risk is treating the sandbox as production-proven before staging ver
 - **Location:** `services/commerce/sellable/auth.py`; `services/commerce/sellable/main.py`; PR #43
 - **Finding:** Legacy dotted HMAC fields are delimiter-ambiguous and do not bind the authenticated bearer-key identity or authorization context.
 - **Action:** Use a domain-separated, length-prefixed v2 envelope that binds the bearer-key hash, method/path/query/body, and context headers; reject duplicate authentication headers; allow legacy v1 only in development/test.
-- **Status:** Implemented in draft PR #43, stacked on #14. Documentation, UCP discovery, CORS, and regressions cover the contract. Exact-head Actions run [46123735568](https://github.com/mahirmlk/sellable/actions/runs/46123735568) passed Python 3.11/3.12 tests/evals, frontend, and Cloudflare; Vercel passed. No payment-provider call was made.
+- **Status:** Implemented in draft PR #43, stacked on #14. Documentation, UCP discovery, CORS, and regressions cover the contract. Exact-head Actions run [46123735568](https://github.com/mahirmlk/sellable/actions/runs/46123735568) passed Python 3.11/3.12 tests/evals, frontend, and Cloudflare; Vercel passed. No payment-provider call was made. Because #43 is stacked on #14, do not deploy or promote #14 by itself; ship only after #43 is merged or both changes are promoted together.
 - **Acceptance:** Production rejects missing/legacy version markers; clients send v2, and signature tests cover delimiter collisions, bearer-key transplantation, context tampering, and duplicate headers.
 
 ## P2 — Medium (before declaring the full sandbox goal complete)
