@@ -290,6 +290,7 @@ def authorize_checkout_pipeline(
 def create_order(
     core, sessions, ctx: ProtocolContext, *, checkout_id: str,
     intent, idempotency_key: str, delegation_id=None,
+    authenticated_agent_id=None,
 ):
     require_capability(sessions, core, ctx, "orders.create")
     try:
@@ -299,6 +300,7 @@ def create_order(
             idempotency_key=idempotency_key,
             delegation_id=_ctx_delegation(ctx, delegation_id),
             trace_id=ctx.trace_id,
+            authenticated_agent_id=authenticated_agent_id,
         )
     except Exception as error:
         raise ProtocolError(409, "ORDER_REFUSED", str(error)) from error
