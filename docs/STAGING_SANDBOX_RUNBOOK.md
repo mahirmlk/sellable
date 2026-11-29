@@ -72,7 +72,7 @@ In the Razorpay dashboard, explicitly select **Test Mode** and create a webhook 
 https://<staging-worker-host>/webhooks/razorpay
 ```
 
-Use the same webhook secret as the staging Worker's `RAZORPAY_WEBHOOK_SECRET`. Subscribe to `payment.captured`, `payment_link.paid`, `payment.failed`, `payment_link.cancelled`, `refund.created`, `refund.processed`, and `refund.failed`; the backend uses the Payment Link events for checkout and the refund events for settlement/reconciliation. Confirm the webhook URL is the staging Worker host, not the production API.
+Use the same webhook secret as the staging Worker's `RAZORPAY_WEBHOOK_SECRET`. Subscribe to `payment.captured`, `payment_link.paid`, `payment.failed`, `payment_link.cancelled`, `refund.created`, `refund.processed`, and `refund.failed`. These are the events this sandbox handles; see Razorpay's [Payment Links webhook event reference](https://razorpay.com/docs/webhooks/payment-links) and [Refunds webhook event reference](https://razorpay.com/docs/webhooks/refunds) for their descriptions. Confirm the webhook URL is the staging Worker host, not the production API.
 
 Use Razorpay's official [Payment Links test flow](https://hdfcbank-collectnow-docs.razorpay.com/payments/payment-links/create/) to open the hosted link and select the test success or failure outcome. Use no live credentials or real payment instrument.
 
