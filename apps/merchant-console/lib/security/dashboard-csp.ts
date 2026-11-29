@@ -5,10 +5,21 @@
  */
 export function createDashboardCsp(
   nonce: string,
-  isDevelopment = false
+  isDevelopment = false,
+  apiOrigin = "https://api.sellable.shop"
 ): string {
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(nonce)) {
     throw new Error("CSP nonce must be base64 encoded");
+  }
+
+  const apiUrl = new URL(apiOrigin);
+  const loopback = new Set(["localhost", "127.0.0.1", "[::1]"]);
+  if (
+    apiUrl.username ||
+    apiUrl.password ||
+    (apiUrl.protocol !== "https:" && !(isDevelopment && apiUrl.protocol === "http:" && loopback.has(apiUrl.hostname)))
+  ) {
+    throw new Error("Dashboard API origin must use HTTPS (except local development)");
   }
 
   const scriptSources = [
@@ -29,7 +40,7 @@ export function createDashboardCsp(
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob:",
     "font-src 'self' data:",
-    `connect-src 'self' https://api.sellable.shop https://*.supabase.co https://*.razorpay.com https://*.rzp.io${isDevelopment ? " http://localhost:8000 http://127.0.0.1:8000" : ""}`,
+    `connect-src 'self' ${apiUrl.origin} https://*.supabase.co https://*.razorpay.com https://*.rzp.io${isDevelopment ? " http://localhost:8000 http://127.0.0.1:8000" : ""}`,
     "frame-src 'self' https://*.razorpay.com https://*.rzp.io",
     "frame-ancestors 'none'",
   ].join("; ");
