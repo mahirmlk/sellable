@@ -37,7 +37,7 @@ jobs:
       - name: Enforce single agent tree
         run: |
           test ! -d services/commerce/agents || (echo "ERROR: duplicate agents tree at services/commerce/agents — only top-level agents/ is canonical" && exit 1)
-          python -c "import agents, sellable.agents.buyer, sellable.agents.seller; assert agents.__file__.startswith('agents') or '/agents/__init__' in agents.__file__.replace(chr(92), '/'), agents.__file__; print('agent tree OK:', agents.__file__)"
+          python -c "import agents, sellable.agents.buyer, sellable.agents.seller; assert agents.__file__.startswith('agents') or '/agents/__init' in agents.__file__.replace(chr(92), '/'), agents.__file__; print('agent tree OK:', agents.__file__)"
 
       - name: Run tests
         run: python -m pytest tests/ -v --tb=short
@@ -106,6 +106,9 @@ jobs:
 
       - name: Audit deployment dependencies
         run: npm audit --audit-level=high
+
+      - name: Build backend container image
+        run: docker build --tag sellable-backend-ci .
 
       - name: Generate Cloudflare environment types
         run: mkdir -p .wrangler && npx wrangler types --path .wrangler/types.d.ts
