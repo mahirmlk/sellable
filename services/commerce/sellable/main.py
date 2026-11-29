@@ -992,7 +992,7 @@ def _commerce_ctx(
     delegation_id: str | None,
     customer_id: str | None,
 ) -> ProtocolContext:
-    return _protocol_ctx(
+    ctx = _protocol_ctx(
         protocol=protocol,
         trace_id=trace_id,
         agent_id=getattr(api_key, "buyer_agent_id", None),
@@ -1000,6 +1000,15 @@ def _commerce_ctx(
         delegation_id=delegation_id,
         customer_id=customer_id,
     )
+    # Only a server-verified HMAC key establishes an authenticated agent
+    # identity. Legacy/demo keys may populate agent_id for compatibility, but
+    # that value must not be treated as a trusted delegation principal.
+    ctx.authenticated_agent_id = (
+        getattr(api_key, "buyer_agent_id", None)
+        if getattr(api_key, "auth_method", None) == "hmac"
+        else None
+    )
+    return ctx
 
 
 def _require(body: dict, *fields: str) -> None:
