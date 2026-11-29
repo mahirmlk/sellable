@@ -299,7 +299,9 @@ def create_order(
             idempotency_key=idempotency_key,
             delegation_id=_ctx_delegation(ctx, delegation_id),
             trace_id=ctx.trace_id,
-            authenticated_agent_id=authenticated_agent_id,
+            # ProtocolContext is populated from the authenticated key by the
+            # transport. Never trust an agent identity carried in the intent.
+            authenticated_agent_id=ctx.agent_id,
         )
     except Exception as error:
         raise ProtocolError(409, "ORDER_REFUSED", str(error)) from error
