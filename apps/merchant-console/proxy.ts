@@ -10,7 +10,12 @@ export async function proxy(request: NextRequest) {
   }
 
   const nonce = btoa(crypto.randomUUID());
-  const csp = createDashboardCsp(nonce, process.env.NODE_ENV === "development");
+  const isDevelopment = process.env.NODE_ENV === "development";
+  const configuredApiUrl = process.env.NEXT_PUBLIC_API_URL;
+  const apiOrigin = configuredApiUrl
+    ? new URL(configuredApiUrl).origin
+    : "https://api.sellable.shop";
+  const csp = createDashboardCsp(nonce, isDevelopment, apiOrigin);
   const forwardedHeaders = new Headers(request.headers);
 
   // Next.js reads the request CSP nonce while rendering and attaches it to
