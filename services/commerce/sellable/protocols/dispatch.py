@@ -18,10 +18,10 @@ class ProtocolContext:
     protocol: str = "rest"
     trace_id: str = ""
     agent_id: str | None = None
-    authenticated_agent_id: str | None = None
     session_id: str | None = None
     delegation_id: str | None = None
     customer_id: str | None = None
+    authenticated_agent_id: str | None = None
 
 
 class ProtocolError(ValueError):
