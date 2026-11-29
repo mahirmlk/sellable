@@ -956,6 +956,47 @@ def test_stale_payment_order_cancels_link_before_releasing_stock(core_and_engine
     assert client.payment_link.cancelled == ["plink_test_0001"]
 
 
+
+def test_stale_expiry_cancels_recorded_link_when_provider_lookup_misses(
+    core_and_engine, monkeypatch
+) -> None:
+    core, _ = core_and_engine
+    order = core.create_order(
+        cart=make_cart(),
+        intent=make_intent(),
+        trace_id="trc_h_expire_lookup_miss",
+        idempotency_key="idem_hardening_expire_lookup_miss",
+    )
+    consent = core.issue_consent(order.order_id)
+    client = FakeRazorpayClient()
+    payments = PaymentService(
+        core, RazorpayAdapter(razorpay_settings(), client=client)
+    )
+    payments.start_payment(order_id=order.order_id, consent_id=consent.consent_id)
+    link_id = core.get_order(order.order_id).provider_link_id
+    assert link_id == "plink_test_0001"
+
+    stale = core.get_order(order.order_id).model_copy(
+        update={"created_at": utc_now() - timedelta(minutes=16)}
+    )
+    core.order_repo.save(stale)
+    # Simulate a provider reference search miss while the persisted link ID
+    # still identifies the link that must be cancelled before releasing stock.
+    monkeypatch.setattr(client.payment_link, "all", lambda _params: {"items": []})
+    expire_payment = lambda order_id, scoped_core: payments.cancel_provider_link_for_expiry(
+        order_id, commerce=scoped_core
+    )
+
+    assert core.expire_stale_unpaid_orders(expire_payment_order=expire_payment) == 1
+    assert client.payment_link.cancelled == [link_id]
+    assert core.get_order(order.order_id).status is OrderStatus.ABORTED
+    assert core.inventory_repo.status_for_order(
+        core.merchant_scope, order.order_id
+    ) == {"AUDIO-CASE-01": "RELEASED"}
+    actions = ledger_actions(core, order.trace_id)
+    assert actions.index("payment.link_cancelled") < actions.index("order.aborted")
+
+
 @pytest.mark.parametrize(
     "response",
     [
