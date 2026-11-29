@@ -465,6 +465,33 @@ def test_capture_without_currency_does_not_settle(
     assert "webhook.currency_mismatch" in ledger_actions(commerce_core, order.trace_id)
 
 
+
+@pytest.mark.parametrize("currency", [None, "", 0, False, {}, []])
+def test_malformed_payment_currency_does_not_fall_back_to_link_currency(
+    commerce_core: CommerceCore, currency
+) -> None:
+    order, payments = start_paid_flow(
+        commerce_core,
+        "trc_h_currency_malformed",
+        f"idem_hardening_cur_malformed_{type(currency).__name__}",
+    )
+    payload = link_paid(
+        order.order_id,
+        payment_id=f"pay_cur_malformed_{type(currency).__name__}",
+        amount=ORDER_TOTAL,
+    )
+    # The payment-link entity has INR, but a present malformed payment
+    # currency must fail closed instead of falling through to that value.
+    payload["payload"]["payment"]["entity"]["currency"] = currency
+    body, signature = signed(payload)
+
+    result = payments.handle_webhook(body, signature)
+
+    assert result.status is PaymentStatus.PAYMENT_PENDING
+    assert commerce_core.get_order(order.order_id).status is OrderStatus.PAYMENT_PENDING
+    assert "webhook.currency_mismatch" in ledger_actions(commerce_core, order.trace_id)
+
+
 def test_corrected_currency_event_is_not_deduplicated_after_mismatch(
     commerce_core: CommerceCore,
 ) -> None:
