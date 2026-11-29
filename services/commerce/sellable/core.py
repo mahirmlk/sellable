@@ -1980,16 +1980,19 @@ class CommerceCore:
 
             active = self.consent_service.active_for_order(order_id)
             if active is not None:
-                events = self.ledger.for_trace(
-                    order.trace_id, merchant_id=order.merchant_id
-                )
-                same_buyer_retry = any(
-                    event.action == "consent.issued"
-                    and event.customer_id == approved_by_user_id
-                    and (event.output_json or {}).get("consent_id") == active.consent_id
-                    for event in events
+                same_buyer_retry = (
+                    approved_by_user_id is not None
+                    and active.order_id == order.order_id
+                    and active.amount_paise == order.amount_paise
+                    and active.payee_id == order.merchant_id
+                    and active.purpose == "single_transaction"
+                    and active.single_use
                 )
                 if same_buyer_retry:
+                    # The authenticated buyer was already matched to this
+                    # persisted order above. Recovery must not depend on the
+                    # audit row: consent persistence can succeed while a
+                    # subsequent ledger write fails.
                     return active
                 raise ValueError("A consent is already active for this order")
 
