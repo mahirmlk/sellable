@@ -448,6 +448,7 @@ def test_capture_without_currency_does_not_settle(
     )
     # Neither the payment entity nor payment-link entity has a currency.
     del payload["payload"]["payment"]["entity"]["currency"]
+    del payload["payload"]["payment_link"]["entity"]["currency"]
     body, signature = signed(payload)
 
     result = payments.handle_webhook(body, signature)
