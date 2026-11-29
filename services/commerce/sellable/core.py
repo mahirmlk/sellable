@@ -1514,8 +1514,15 @@ class CommerceCore:
         idempotency_key: str,
         delegation_id: str | None = None,
         trace_id: str,
+        authenticated_agent_id: str | None = None,
     ) -> Order:
         from sellable.contracts import CheckoutStatus
+
+        if (
+            authenticated_agent_id is not None
+            and intent.buyer_agent_id != authenticated_agent_id
+        ):
+            raise ValueError("AGENT_MISMATCH: intent does not match the authenticated agent")
 
         with self._order_lock:
             checkout = self.checkout_service.get_checkout(checkout_id, self.merchant_scope)
@@ -1568,7 +1575,7 @@ class CommerceCore:
                     merchant_id=self.merchant_scope,
                     amount_paise=checkout.grand_total_paise,
                     categories=self._line_categories(checkout.lines),
-                    agent_id=intent.buyer_agent_id,
+                    agent_id=authenticated_agent_id or intent.buyer_agent_id,
                 )
                 self._record(
                     trace_id=trace_id,
