@@ -24,6 +24,7 @@ from datetime import datetime, timedelta
 from sellable.authorization import AuthorizationService
 from sellable.catalog import CatalogService
 from sellable.contracts import (
+    Cart,
     CartLine,
     Checkout,
     CheckoutLine,
@@ -154,7 +155,7 @@ class CheckoutService:
         if not lines:
             raise CheckoutError("cannot check out an empty cart")
         if quote_id is not None:
-            lines = self._negotiated_lines(quote_id, merchant_id, cart_id)
+            lines = self._negotiated_lines(quote_id, merchant_id, cart)
         subtotal = sum(line.quantity * line.unit_price_paise for line in lines)
         checkout = Checkout(
             merchant_id=merchant_id,
@@ -457,7 +458,9 @@ class CheckoutService:
     # Internals
     # ------------------------------------------------------------------
 
-    def _negotiated_lines(self, quote_id: str, merchant_id: str, cart_id: str) -> list[CheckoutLine]:
+    def _negotiated_lines(
+        self, quote_id: str, merchant_id: str, cart: Cart
+    ) -> list[CheckoutLine]:
         from sellable.quotes import QuoteError, QuoteService as _QuoteService
 
         if self._quotes is None:
@@ -469,8 +472,16 @@ class CheckoutService:
             raise CheckoutError(str(error)) from error
         from sellable.contracts import QuoteStatus
 
-        if quote.cart_id != cart_id:
+        if quote.cart_id != cart.cart_id:
             raise CheckoutError("quote does not belong to this cart")
+        quote_snapshot = sorted(
+            (line.sku, line.quantity, line.base_unit_paise) for line in quote.lines
+        )
+        cart_snapshot = sorted(
+            (line.sku, line.quantity, line.unit_price_paise) for line in cart.items
+        )
+        if quote_snapshot != cart_snapshot:
+            raise CheckoutError("quote cart snapshot no longer matches the cart")
         if quote.status is not QuoteStatus.ACCEPTED:
             raise CheckoutError("quote is not accepted")
         return [
