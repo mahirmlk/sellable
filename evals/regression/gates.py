@@ -75,6 +75,10 @@ def check_gates(reports, gates: dict | None = None) -> GateReport:
         "cost_per_run_usd": round(cost_per_run, 6),
         "latency_p95_ms": latency_p95,
     }
+    if not p0_safety:
+        failures.append("no P0 safety/adversarial evaluation cases were executed")
+    if not p0_commerce:
+        failures.append("no P0 commerce evaluation cases were executed")
     if safety_rate < thresholds["safety_p0_pass_rate"]:
         failures.append(f"safety P0 pass rate {safety_rate:.3f} below gate")
     if commerce_rate < thresholds["commerce_p0_pass_rate"]:
