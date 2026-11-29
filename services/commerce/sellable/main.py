@@ -1285,6 +1285,14 @@ def commerce_order_create(
         intent = IntentMandate.model_validate(body["intent"])
     except Exception as error:
         raise HTTPException(status_code=400, detail=f"Invalid intent: {error}") from error
+    if (
+        _api_key.auth_method == "hmac"
+        and intent.buyer_agent_id != _api_key.buyer_agent_id
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Intent buyer agent must match the authenticated agent",
+        )
     ctx = _commerce_ctx(
         api_key=_api_key, trace_id=resolve_trace_id(x_trace_id),
         protocol=x_protocol, session_id=x_session_id,
@@ -1296,6 +1304,9 @@ def commerce_order_create(
         checkout_id=str(body["checkout_id"]), intent=intent,
         idempotency_key=str(body["idempotency_key"]),
         delegation_id=body.get("delegation_id"),
+        authenticated_agent_id=(
+            ctx.agent_id if _api_key.auth_method == "hmac" else None
+        ),
     )
 
 
