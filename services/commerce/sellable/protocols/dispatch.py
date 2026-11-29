@@ -290,7 +290,6 @@ def authorize_checkout_pipeline(
 def create_order(
     core, sessions, ctx: ProtocolContext, *, checkout_id: str,
     intent, idempotency_key: str, delegation_id=None,
-    authenticated_agent_id=None,
 ):
     require_capability(sessions, core, ctx, "orders.create")
     try:
