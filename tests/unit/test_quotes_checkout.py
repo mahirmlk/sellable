@@ -381,6 +381,39 @@ def test_checkout_with_accepted_quote_uses_negotiated_prices(
     assert authorized.grand_total_paise == 65_000
 
 
+
+def test_checkout_rejects_accepted_quote_after_cart_changes(
+    commerce_core: CommerceCore,
+) -> None:
+    trace_id = _trace()
+    cart = commerce_core.create_cart(trace_id=trace_id)
+    cart = commerce_core.cart_add_item(
+        cart.cart_id,
+        "AUDIO-CASE-01",
+        1,
+        expected_version=cart.version,
+        trace_id=trace_id,
+    )
+    quote = commerce_core.create_quote(cart.cart_id, trace_id=trace_id)
+    assert (
+        commerce_core.negotiate_quote(quote.quote_id, 65_000, trace_id=trace_id)
+        == QuoteNegotiationOutcome.ACCEPTED
+    )
+
+    commerce_core.cart_set_quantity(
+        cart.cart_id,
+        "AUDIO-CASE-01",
+        2,
+        expected_version=cart.version,
+        trace_id=trace_id,
+    )
+
+    with pytest.raises(CheckoutError, match="snapshot"):
+        commerce_core.create_checkout(
+            cart.cart_id, trace_id=trace_id, quote_id=quote.quote_id
+        )
+
+
 def test_quote_and_checkout_cross_merchant_isolation(
     commerce_core: CommerceCore,
 ) -> None:
