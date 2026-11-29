@@ -24,6 +24,7 @@ from datetime import datetime, timedelta
 from sellable.authorization import AuthorizationService
 from sellable.catalog import CatalogService
 from sellable.contracts import (
+    Cart,
     CartLine,
     Checkout,
     CheckoutLine,
@@ -154,7 +155,7 @@ class CheckoutService:
         if not lines:
             raise CheckoutError("cannot check out an empty cart")
         if quote_id is not None:
-            lines = self._negotiated_lines(quote_id, merchant_id, cart_id)
+            lines = self._negotiated_lines(quote_id, merchant_id, cart)
         subtotal = sum(line.quantity * line.unit_price_paise for line in lines)
         checkout = Checkout(
             merchant_id=merchant_id,
@@ -236,10 +237,64 @@ class CheckoutService:
             checkout_id, merchant_id, {CheckoutStatus.VALIDATED, CheckoutStatus.PRICED}
         )
         self._require_fresh(checkout)
-        cart_lines = [
-            CartLine(sku=l.sku, quantity=l.quantity, unit_price_paise=l.unit_price_paise)
-            for l in checkout.lines
-        ]
+        negotiated_units: dict[str, int] = {}
+        cart_lines: list[CartLine] = []
+        quote_lines: dict[str, tuple[int, int, int]] = {}
+        if checkout.quote_id is not None:
+            if self._quotes is None:
+                raise CheckoutError("quotes are not configured")
+            from sellable.quotes import QuoteService as _QuoteService
+
+            quote = _QuoteService(
+                self._catalog, self._quotes, self._policy_stub()
+            ).get_quote(checkout.quote_id, merchant_id)
+            from sellable.contracts import QuoteStatus
+
+            if quote.status is not QuoteStatus.ACCEPTED:
+                raise CheckoutError("quote is no longer accepted")
+            quote_lines = {
+                line.sku: (
+                    line.quantity,
+                    line.base_unit_paise,
+                    line.negotiated_unit_paise,
+                )
+                for line in quote.lines
+            }
+            if len(quote_lines) != len(quote.lines):
+                raise CheckoutError("quote contains duplicate SKU lines")
+
+        for line in checkout.lines:
+            if checkout.quote_id is not None:
+                # Bind checkout pricing to the accepted quote snapshot. Never
+                # replace a stale quoted base with today's catalog price.
+                product = self._catalog.get(line.sku)
+                quote_snapshot = quote_lines.get(line.sku)
+                if (
+                    quote_snapshot is None
+                    or quote_snapshot[0] != line.quantity
+                    or quote_snapshot[1] != product.price_paise
+                    or quote_snapshot[2] != line.unit_price_paise
+                ):
+                    raise CheckoutError(
+                        "accepted quote snapshot changed; restart checkout"
+                    )
+                cart_lines.append(
+                    CartLine(
+                        sku=line.sku,
+                        quantity=line.quantity,
+                        unit_price_paise=quote_snapshot[1],
+                    )
+                )
+                if line.unit_price_paise != quote_snapshot[1]:
+                    negotiated_units[line.sku] = line.unit_price_paise
+            else:
+                cart_lines.append(
+                    CartLine(
+                        sku=line.sku,
+                        quantity=line.quantity,
+                        unit_price_paise=line.unit_price_paise,
+                    )
+                )
         candidates = self._promotions.active_for_merchant(merchant_id)
         usage = self._promotions.usage(merchant_id)
         promo_lines = [
@@ -266,6 +321,7 @@ class CheckoutService:
         try:
             breakdown = self._pricing.price(
                 cart_lines,
+                negotiated_units=negotiated_units or None,
                 promotion=promotion,
                 tax_total_paise=tax_total_paise,
                 shipping_total_paise=shipping_total_paise,
@@ -435,7 +491,9 @@ class CheckoutService:
     # Internals
     # ------------------------------------------------------------------
 
-    def _negotiated_lines(self, quote_id: str, merchant_id: str, cart_id: str) -> list[CheckoutLine]:
+    def _negotiated_lines(
+        self, quote_id: str, merchant_id: str, cart: Cart
+    ) -> list[CheckoutLine]:
         from sellable.quotes import QuoteError, QuoteService as _QuoteService
 
         if self._quotes is None:
@@ -447,8 +505,16 @@ class CheckoutService:
             raise CheckoutError(str(error)) from error
         from sellable.contracts import QuoteStatus
 
-        if quote.cart_id != cart_id:
+        if quote.cart_id != cart.cart_id:
             raise CheckoutError("quote does not belong to this cart")
+        quote_snapshot = sorted(
+            (line.sku, line.quantity, line.base_unit_paise) for line in quote.lines
+        )
+        cart_snapshot = sorted(
+            (line.sku, line.quantity, line.unit_price_paise) for line in cart.items
+        )
+        if quote_snapshot != cart_snapshot:
+            raise CheckoutError("quote cart snapshot no longer matches the cart")
         if quote.status is not QuoteStatus.ACCEPTED:
             raise CheckoutError("quote is not accepted")
         return [
