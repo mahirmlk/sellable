@@ -155,10 +155,33 @@ def _settle(client: TestClient, order_id: str, amount_paise: int) -> dict:
     app.dependency_overrides[get_authenticated_user] = lambda: AuthenticatedUser(
         auth_user_id="buyer-test-user"
     )
+    from sellable.main import get_scoped_commerce_signed
+
+    core = app.dependency_overrides[get_scoped_commerce_signed]()
+    original_record = core._record
+
+    def fail_consent_audit(**kwargs):
+        if kwargs.get("action") == "consent.issued":
+            raise RuntimeError("injected audit persistence failure")
+        return original_record(**kwargs)
+
+    core._record = fail_consent_audit
+    try:
+        failed = TestClient(app, raise_server_exceptions=False).post(
+            f"/buyer/orders/{order_id}/consent"
+        )
+    finally:
+        core._record = original_record
+    assert failed.status_code == 500
+    persisted = core.consent_service.active_for_order(order_id)
+    assert persisted is not None
+
+    # Retry recovers the same persisted single-use consent even though the
+    # first response failed after consent persistence but before audit append.
     buyer_consent = client.post(f"/buyer/orders/{order_id}/consent")
     assert buyer_consent.status_code == 200, buyer_consent.text
     consent_id = buyer_consent.json()["consent_id"]
-    # Same authenticated buyer retry returns the existing single-use consent.
+    assert consent_id == persisted.consent_id
     retry = client.post(f"/buyer/orders/{order_id}/consent")
     assert retry.status_code == 200, retry.text
     assert retry.json()["consent_id"] == consent_id
