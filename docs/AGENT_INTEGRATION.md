@@ -30,55 +30,30 @@ Read requests accept a merchant-issued key in `X-Agent-Key`; its hash resolves
 the owning merchant and buyer identity. The demo key works only against local
 development data.
 
-Mutating agent requests outside development/test must use a signed bearer
-request. Send the merchant-issued key as `Authorization: Bearer <key>`; do not
-send `X-Agent-Key` on a signed request, because that selects the legacy static
-key path. Build the HMAC canonical string from the exact request values:
+Mutating agent requests outside development/test must use HMAC v2.
+Send the merchant-issued key as `Authorization: Bearer <key>`; do not send
+`X-Agent-Key` on a signed request. Deployed environments require
+`X-Signature-Version: v2` and bind the bearer-key hash, request method/path/
+query/body, and the authorization context headers `X-Delegation-Id`,
+`X-Session-Id`, `X-Protocol`, `X-Customer-Id`, and `X-Trace-Id`. Legacy
+dotted v1 signatures are accepted only in development/test.
 
-```text
-timestamp.nonce.agent_id.method.path.query.sha256(body)
-```
+V2 signs a domain-separated, length-prefixed byte string. Start with
+`SELLABLE-AGENT-REQUEST\\0v2\\0`; append each field as a four-byte unsigned
+big-endian UTF-8 byte length followed by the UTF-8 bytes. Fields, in order:
+timestamp, nonce, agent ID, uppercase HTTP method, URL path, raw query string,
+body SHA-256 hex (empty for no body), SHA-256 hex of the bearer key, then the
+five context-header values in the order listed above (empty when absent).
+HMAC-SHA256 these bytes with the staging `BUYER_AGENT_HMAC_SECRET` and send
+the lowercase hex digest as `X-Signature`. Timestamps are valid for five
+minutes and nonces are single-use. Do not send duplicate authentication or
+context headers.
 
-`query` is the raw URL query without `?`; hash the exact body bytes with
-SHA-256, or use an empty string for an empty body. Join the seven fields with
-literal periods and HMAC-SHA256 the UTF-8 canonical bytes using the staging
-`BUYER_AGENT_HMAC_SECRET`. Send the lowercase hex digest in `X-Signature`,
-along with `X-Agent-Id`, `X-Timestamp`, and a unique `X-Nonce`. The timestamp
-window is five minutes, and a nonce can be used only once. For JSON writes, sign
-the exact serialized bytes that you send:
-
-```python
-import hashlib
-import hmac
-import secrets
-import time
-from urllib.parse import urlsplit
-
-def signed_headers(url, method, body, agent_key, hmac_secret, agent_id):
-    target = urlsplit(url)
-    timestamp = str(int(time.time()))
-    nonce = secrets.token_hex(16)
-    body_hash = hashlib.sha256(body).hexdigest() if body else ""
-    canonical = ".".join([
-        timestamp, nonce, agent_id, method.upper(),
-        target.path, target.query, body_hash,
-    ])
-    signature = hmac.new(
-        hmac_secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256
-    ).hexdigest()
-    return {
-        "Authorization": f"Bearer {agent_key}",
-        "X-Agent-Id": agent_id,
-        "X-Timestamp": timestamp,
-        "X-Nonce": nonce,
-        "X-Signature": signature,
-        "Content-Type": "application/json",
-    }
-```
-
-Production and staging require this signed form for mutating agent routes;
-read-only requests may use the API key alone. Deployed payments accept
-Razorpay Test Mode only.
+For an executable signing helper, follow the v2 Python example in
+[the versioned agent-auth guide](https://github.com/mahirmlk/sellable/blob/codex/agent-signature-v2/docs/AGENT_INTEGRATION.md).
+Production and staging require this form for mutating agent routes; read-only
+requests may use the merchant API key. Deployed payments accept Razorpay Test
+Mode only.
 
 ## 3. Negotiate capabilities
 
@@ -94,12 +69,15 @@ Pass `X-Session-Id` on later calls. Calls outside the negotiated set get
 
 ## 4. Link customer identity (when needed)
 
-Public browsing needs no identity. Anything customer-scoped does:
+Public browsing needs no identity. Anything customer-scoped does. An agent
+may request a link, but only the authenticated customer whose Supabase subject
+matches the requested customer ID can approve it. Agent credentials cannot
+approve links, assert merchant approval, or read an approval code:
 
 ```http
-POST /commerce/identity/link            # {customer_id, agent_id?} → link + one-time code
-POST /commerce/identity/link/approve    # {link_id, link_code} or merchant approval
-GET  /commerce/identity/me?link_id=…    # resolved linked context
+POST /commerce/identity/link                         # {customer_id, agent_id?} → PENDING link metadata (no approval secret)
+POST /buyer/identity/links/{link_id}/approve?merchant_id=… # verified Supabase user must match link customer_id
+GET  /commerce/identity/me?link_id=…                 # resolved linked context
 ```
 
 ## 5. Delegate bounded permissions
@@ -139,11 +117,12 @@ Money moves only after a signed provider webhook; the webhook uses Razorpay's
 provider signature, not agent HMAC:
 
 ```http
-POST /agent/consents.request   # {order_id} → single-use, amount+payee-bound consent
-POST /orders/{id}/payment      # {consent_id} → provider attempt (PAYMENT_PENDING)
+POST /agent/consents.request       # {order_id} → 202 request; never creates or returns consent
+POST /buyer/orders/{id}/consent  # verified Supabase subject must match persisted checkout/quote customer_id
+POST /orders/{id}/payment        # {consent_id} from buyer confirmation → provider attempt
 # provider webhook, Razorpay-signature-verified → reconciled → PAID
 # (staging accepts Razorpay Test Mode only; delivery claims and strict
-# transitions make duplicates collapse to one settlement)
+# transitions make duplicate events settle once)
 ```
 
 Or drive one tool at a time:
