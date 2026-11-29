@@ -381,7 +381,6 @@ def test_checkout_with_accepted_quote_uses_negotiated_prices(
     assert authorized.grand_total_paise == 65_000
 
 
-
 def test_checkout_rejects_accepted_quote_after_cart_changes(
     commerce_core: CommerceCore,
 ) -> None:
