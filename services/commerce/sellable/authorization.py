@@ -175,7 +175,7 @@ class AuthorizationService:
         if self._usage_lookup is not None:
             try:
                 usage_count = int(self._usage_lookup(delegation_id))
-            except Exception:  # noqa: BLE001 — usage is advisory, fail open to None
+            except Exception:  # noqa: BLE001 — limited grants deny when usage is unavailable
                 usage_count = None
         return decide(
             grant,
