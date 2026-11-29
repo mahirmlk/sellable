@@ -8,6 +8,7 @@ authorization check only runs when ``delegation_id`` is supplied.
 from __future__ import annotations
 
 from datetime import timedelta
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -237,6 +238,53 @@ def test_delegation_repository_save_get_revoke(commerce_core: CommerceCore) -> N
         repo.revoke(grant.delegation_id, "mrc_other")
 
 
+def test_frequency_limit_denies_when_usage_lookup_is_unavailable(
+    commerce_core: CommerceCore,
+) -> None:
+    grant = _grant(commerce_core.merchant_scope, frequency_limit=1)
+    commerce_core.delegation_repo.save(grant)
+
+    def unavailable(_delegation_id: str) -> int:
+        raise RuntimeError("ledger unavailable")
+
+    service = AuthorizationService(
+        delegation_lookup=commerce_core.delegation_repo,
+        usage_lookup=unavailable,
+    )
+    decision = service.authorize(
+        delegation_id=grant.delegation_id,
+        scope=OperationScope.CHECKOUT_WRITE,
+        merchant_id=commerce_core.merchant_scope,
+        amount_paise=69_900,
+    )
+
+    assert decision.outcome == AuthorizationOutcome.DENY
+    assert decision.reason_code == "DELEGATION_USAGE_UNAVAILABLE"
+
+
+def test_delegation_usage_scans_past_first_ledger_page(
+    commerce_core: CommerceCore, monkeypatch
+) -> None:
+    records = [
+        SimpleNamespace(sequence=index, action="audit.note", inputs_json={})
+        for index in range(1, 501)
+    ]
+    records.append(
+        SimpleNamespace(
+            sequence=501,
+            action="order.created",
+            inputs_json={"delegation_id": "dlg_after_first_page"},
+        )
+    )
+
+    def events_after(sequence: int, *, limit: int, merchant_id: str):
+        assert merchant_id == commerce_core.merchant_scope
+        return [record for record in records if record.sequence > sequence][:limit]
+
+    monkeypatch.setattr(commerce_core.ledger, "events_after", events_after)
+    assert commerce_core._delegation_usage("dlg_after_first_page") == 1
+
+
 def test_agent_identity_and_reputation_roundtrip(commerce_core: CommerceCore) -> None:
     engine = commerce_core.delegation_repo._engine
     repo = AgentIdentityRepository(engine=engine)
@@ -344,6 +392,125 @@ def test_core_order_held_by_require_human_delegation(
         delegation_id=grant.delegation_id,
     )
     assert order.requires_approval is True
+
+
+def test_checkout_order_rejects_delegation_for_another_agent(
+    commerce_core: CommerceCore,
+) -> None:
+    grant = _grant(commerce_core.merchant_scope, subject_agent_id="agent_1")
+    commerce_core.delegation_repo.save(grant)
+
+    trace_id = _trace()
+    cart = commerce_core.create_cart(trace_id=trace_id)
+    cart = commerce_core.cart_add_item(
+        cart.cart_id,
+        "AUDIO-CASE-01",
+        1,
+        expected_version=1,
+        trace_id=trace_id,
+    )
+    cart = commerce_core.cart_start_checkout(
+        cart.cart_id, expected_version=2, trace_id=trace_id
+    )
+    checkout = commerce_core.create_checkout(cart.cart_id, trace_id=trace_id)
+    commerce_core.checkout_validate(checkout.checkout_id, trace_id=trace_id)
+    commerce_core.checkout_price(checkout.checkout_id, trace_id=trace_id)
+    authorized = commerce_core.checkout_authorize(
+        checkout.checkout_id, trace_id=trace_id
+    )
+
+    key = f"idem_agent_mismatch_{uuid4().hex}"
+    with pytest.raises(ValueError, match="AGENT_MISMATCH"):
+        commerce_core.create_order_from_checkout(
+            authorized.checkout_id,
+            intent=_intent().model_copy(
+                update={"buyer_agent_id": "agent_1"}
+            ),
+            idempotency_key=key,
+            delegation_id=grant.delegation_id,
+            trace_id=trace_id,
+            authenticated_agent_id="presenting_agent",
+        )
+    assert commerce_core.order_repo.for_idempotency_key(
+        commerce_core.merchant_scope, key
+    ) is None
+
+
+
+def test_protocol_dispatch_binds_mcp_order_to_context_agent(
+    commerce_core: CommerceCore,
+) -> None:
+    from sellable.protocols.dispatch import ProtocolContext, ProtocolError, create_order
+
+    trace_id = _trace()
+    cart = commerce_core.create_cart(trace_id=trace_id)
+    cart = commerce_core.cart_add_item(
+        cart.cart_id,
+        "AUDIO-CASE-01",
+        1,
+        expected_version=1,
+        trace_id=trace_id,
+    )
+    cart = commerce_core.cart_start_checkout(
+        cart.cart_id, expected_version=2, trace_id=trace_id
+    )
+    checkout = commerce_core.create_checkout(cart.cart_id, trace_id=trace_id)
+    commerce_core.checkout_validate(checkout.checkout_id, trace_id=trace_id)
+    commerce_core.checkout_price(checkout.checkout_id, trace_id=trace_id)
+    authorized = commerce_core.checkout_authorize(
+        checkout.checkout_id, trace_id=trace_id
+    )
+    key = f"idem_mcp_agent_binding_{uuid4().hex}"
+
+    with pytest.raises(ProtocolError, match="AGENT_MISMATCH"):
+        create_order(
+            commerce_core,
+            None,
+            ProtocolContext(
+                protocol="mcp",
+                trace_id=trace_id,
+                agent_id="presenting_agent",
+                authenticated_agent_id="presenting_agent",
+            ),
+            checkout_id=authorized.checkout_id,
+            intent=_intent().model_copy(update={"buyer_agent_id": "spoofed_agent"}),
+            idempotency_key=key,
+        )
+
+    assert commerce_core.order_repo.for_idempotency_key(
+        commerce_core.merchant_scope, key
+    ) is None
+
+
+
+def test_commerce_context_trusts_only_hmac_agent_identity() -> None:
+    from sellable.auth import AgentApiKey
+    from sellable.main import _commerce_ctx
+
+    common = {
+        "merchant_id": "mrc_context_test",
+        "buyer_agent_id": "agent_context_test",
+    }
+    hmac_ctx = _commerce_ctx(
+        api_key=AgentApiKey(key_id="hmac:test", auth_method="hmac", **common),
+        trace_id="trc_context_hmac",
+        protocol="mcp",
+        session_id=None,
+        delegation_id=None,
+        customer_id=None,
+    )
+    legacy_ctx = _commerce_ctx(
+        api_key=AgentApiKey(key_id="agent:test", auth_method="agent-key", **common),
+        trace_id="trc_context_legacy",
+        protocol="mcp",
+        session_id=None,
+        delegation_id=None,
+        customer_id=None,
+    )
+
+    assert hmac_ctx.agent_id == legacy_ctx.agent_id == "agent_context_test"
+    assert hmac_ctx.authenticated_agent_id == "agent_context_test"
+    assert legacy_ctx.authenticated_agent_id is None
 
 
 # --- Outbox (§27) --------------------------------------------------------------
