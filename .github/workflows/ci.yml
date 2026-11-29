@@ -107,6 +107,9 @@ jobs:
       - name: Audit deployment dependencies
         run: npm audit --audit-level=high
 
+      - name: Build backend container image
+        run: docker build --tag sellable-backend-ci .
+
       - name: Generate Cloudflare environment types
         run: mkdir -p .wrangler && npx wrangler types --path .wrangler/types.d.ts
 
