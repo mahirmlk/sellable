@@ -375,10 +375,13 @@ def test_checkout_order_rejects_delegation_for_another_agent(
     with pytest.raises(ValueError, match="AGENT_MISMATCH"):
         commerce_core.create_order_from_checkout(
             authorized.checkout_id,
-            intent=_intent(),
+            intent=_intent().model_copy(
+                update={"buyer_agent_id": "agent_1"}
+            ),
             idempotency_key=key,
             delegation_id=grant.delegation_id,
             trace_id=trace_id,
+            authenticated_agent_id="presenting_agent",
         )
     assert commerce_core.order_repo.for_idempotency_key(
         commerce_core.merchant_scope, key
