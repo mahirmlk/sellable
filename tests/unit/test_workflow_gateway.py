@@ -57,6 +57,38 @@ def buyer_intent(budget_ceiling_paise: int = 600_000) -> IntentMandate:
     )
 
 
+def test_order_rejects_intent_agent_spoofing_for_signed_caller(
+    commerce_core: CommerceCore,
+) -> None:
+    from sellable.auth import AgentApiKey, get_agent_api_key_signed
+    from sellable.main import get_scoped_commerce_signed
+
+    app.dependency_overrides[get_agent_api_key_signed] = lambda: AgentApiKey(
+        key_id="hmac:presenting",
+        merchant_id=commerce_core.merchant_scope,
+        buyer_agent_id="presenting_agent",
+        auth_method="hmac",
+    )
+    app.dependency_overrides[get_scoped_commerce_signed] = lambda: commerce_core
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/commerce/orders",
+                json={
+                    "checkout_id": "checkout_unused",
+                    "intent": buyer_intent().model_dump(mode="json"),
+                    "idempotency_key": "idem_intent_agent_spoof",
+                },
+            )
+        assert response.status_code == 403
+        assert "authenticated agent" in response.json()["detail"]
+        assert commerce_core.order_repo.for_idempotency_key(
+            commerce_core.merchant_scope, "idem_intent_agent_spoof"
+        ) is None
+    finally:
+        app.dependency_overrides.clear()
+
+
 def test_hmac_signed_request_is_authenticated_and_replay_is_rejected(
     commerce_core: CommerceCore,
     monkeypatch: pytest.MonkeyPatch,
