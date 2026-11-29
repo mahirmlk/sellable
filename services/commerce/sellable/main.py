@@ -1124,7 +1124,7 @@ def _commerce_ctx(
     delegation_id: str | None,
     customer_id: str | None,
 ) -> ProtocolContext:
-    return _protocol_ctx(
+    ctx = _protocol_ctx(
         protocol=protocol,
         trace_id=trace_id,
         agent_id=getattr(api_key, "buyer_agent_id", None),
@@ -1132,6 +1132,15 @@ def _commerce_ctx(
         delegation_id=delegation_id,
         customer_id=customer_id,
     )
+    # Only a server-verified HMAC key establishes an authenticated agent
+    # identity. Legacy/demo keys may populate agent_id for compatibility, but
+    # that value must not be treated as a trusted delegation principal.
+    ctx.authenticated_agent_id = (
+        getattr(api_key, "buyer_agent_id", None)
+        if getattr(api_key, "auth_method", None) == "hmac"
+        else None
+    )
+    return ctx
 
 
 def _require(body: dict, *fields: str) -> None:
@@ -1417,6 +1426,14 @@ def commerce_order_create(
         intent = IntentMandate.model_validate(body["intent"])
     except Exception as error:
         raise HTTPException(status_code=400, detail=f"Invalid intent: {error}") from error
+    if (
+        _api_key.auth_method == "hmac"
+        and intent.buyer_agent_id != _api_key.buyer_agent_id
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Intent buyer agent must match the authenticated agent",
+        )
     ctx = _commerce_ctx(
         api_key=_api_key, trace_id=resolve_trace_id(x_trace_id),
         protocol=x_protocol, session_id=x_session_id,
