@@ -39,7 +39,7 @@ query/body, and the authorization context headers `X-Delegation-Id`,
 dotted v1 signatures are accepted only in development/test.
 
 V2 signs a domain-separated, length-prefixed byte string. Start with
-`SELLABLE-AGENT-REQUEST\\0v2\\0`; append each field as a four-byte unsigned
+`SELLABLE-AGENT-REQUEST\0v2\0`; append each field as a four-byte unsigned
 big-endian UTF-8 byte length followed by the UTF-8 bytes. Fields, in order:
 timestamp, nonce, agent ID, uppercase HTTP method, URL path, raw query string,
 body SHA-256 hex (empty for no body), SHA-256 hex of the bearer key, then the
@@ -49,8 +49,59 @@ the lowercase hex digest as `X-Signature`. Timestamps are valid for five
 minutes and nonces are single-use. Do not send duplicate authentication or
 context headers.
 
-For an executable signing helper, follow the v2 Python example in
-[the versioned agent-auth guide](https://github.com/mahirmlk/sellable/blob/codex/agent-signature-v2/docs/AGENT_INTEGRATION.md).
+Use the exact request body bytes and include every context header you
+send. This helper shows the v2 encoding:
+
+```python
+import hashlib
+import hmac
+import secrets
+import time
+from urllib.parse import urlsplit
+
+CONTEXT = (
+    ("X-Delegation-Id", ""),
+    ("X-Session-Id", ""),
+    ("X-Protocol", ""),
+    ("X-Customer-Id", ""),
+    ("X-Trace-Id", ""),
+)
+
+def signed_headers(url, method, body, agent_key, hmac_secret, agent_id, context=None):
+    target = urlsplit(url)
+    timestamp = str(int(time.time()))
+    nonce = secrets.token_hex(16)
+    body_hash = hashlib.sha256(body).hexdigest() if body else ""
+    supplied = context or {}
+    context_values = tuple(supplied.get(name, default) for name, default in CONTEXT)
+    fields = (
+        timestamp, nonce, agent_id, method.upper(), target.path, target.query,
+        body_hash, hashlib.sha256(agent_key.encode("utf-8")).hexdigest(),
+        *context_values,
+    )
+    canonical = bytearray(b"SELLABLE-AGENT-REQUEST\\0v2\\0")
+    for field in fields:
+        value = field.encode("utf-8")
+        canonical.extend(len(value).to_bytes(4, "big"))
+        canonical.extend(value)
+    signature = hmac.new(
+        hmac_secret.encode("utf-8"), bytes(canonical), hashlib.sha256
+    ).hexdigest()
+    headers = {
+        "Authorization": f"Bearer {agent_key}",
+        "X-Agent-Id": agent_id,
+        "X-Timestamp": timestamp,
+        "X-Nonce": nonce,
+        "X-Signature-Version": "v2",
+        "X-Signature": signature,
+        "Content-Type": "application/json",
+    }
+    headers.update({name: value for name, value in zip(
+        (item[0] for item in CONTEXT), context_values
+    ) if value})
+    return headers
+```
+
 Production and staging require this form for mutating agent routes; read-only
 requests may use the merchant API key. Deployed payments accept Razorpay Test
 Mode only.
