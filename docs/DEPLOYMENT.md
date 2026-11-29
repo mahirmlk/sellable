@@ -242,12 +242,13 @@ work that does not require the Cloudflare proxy.
    `NEXT_PUBLIC_API_URL` environment variable and redeploy the frontend.
    Update the Razorpay test webhook URL to the new backend address.
 
-The Worker currently exposes a `workers.dev` hostname. Bind the production
-custom domain in the Cloudflare dashboard (or add a reviewed route to
-`wrangler.jsonc`) before setting Vercel and Razorpay to
-`https://api.sellable.shop`. Retire or disable any old Vercel project that
-served the Python backend after the Cloudflare API has passed health checks;
-keep the Merchant Console project live.
+The production Wrangler configuration already binds `api.sellable.shop` as
+its custom domain and disables generated `workers.dev` and preview URLs. Verify
+the route and HTTPS readiness before pointing Vercel and Razorpay Test Mode at
+`https://api.sellable.shop`. The isolated staging Worker intentionally retains
+its own `workers.dev` URL. After the Cloudflare API has passed health checks,
+retire or disable any old Vercel project that served the Python backend; keep
+the Merchant Console project live.
 
 The Container uses Cloudflare's `standard-1` profile as an initial capacity
 setting. Review Cloudflare's current account pricing and observed memory/CPU
@@ -283,7 +284,13 @@ In Razorpay **Test Mode**:
 
 1. Webhook URL: `https://api.sellable.shop/webhooks/razorpay`
 2. Secret: same value as `RAZORPAY_WEBHOOK_SECRET`
-3. Events: `payment.captured`, `payment.failed`
+3. Events: `payment.captured`, `payment_link.paid`, `payment.failed`,
+   `payment_link.cancelled`, `refund.created`, `refund.processed`,
+   `refund.failed`. These are the events handled by the backend; enable all of them
+   for the complete sandbox checkout and refund flow. See Razorpay's
+   [Payment Links webhook event reference](https://razorpay.com/docs/webhooks/payment-links)
+   and [Refunds webhook event reference](https://razorpay.com/docs/webhooks/refunds)
+   for provider event descriptions.
 
 Webhook delivery is idempotent — duplicate events are ignored and never double-
 settle an order.
