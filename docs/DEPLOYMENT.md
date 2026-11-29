@@ -258,7 +258,10 @@ In Razorpay **Test Mode**:
 
 1. Webhook URL: `https://api.sellable.shop/webhooks/razorpay`
 2. Secret: same value as `RAZORPAY_WEBHOOK_SECRET`
-3. Events: `payment.captured`, `payment.failed`
+3. Events: `payment.captured`, `payment_link.paid`, `payment.failed`,
+   `payment_link.cancelled`, `refund.created`, `refund.processed`,
+   `refund.failed`. These are the events handled by the backend; enable all of them
+   for the complete sandbox checkout and refund flow.
 
 Webhook delivery is idempotent — duplicate events are ignored and never double-
 settle an order.
