@@ -262,7 +262,10 @@ In Razorpay **Test Mode**:
 3. Events: `payment.captured`, `payment_link.paid`, `payment.failed`,
    `payment_link.cancelled`, `refund.created`, `refund.processed`,
    `refund.failed`. These are the events handled by the backend; enable all of them
-   for the complete sandbox checkout and refund flow.
+   for the complete sandbox checkout and refund flow. See Razorpay's
+   [Payment Links webhook event reference](https://razorpay.com/docs/webhooks/payment-links)
+   and [Refunds webhook event reference](https://razorpay.com/docs/webhooks/refunds)
+   for provider event descriptions.
 
 Webhook delivery is idempotent — duplicate events are ignored and never double-
 settle an order.
