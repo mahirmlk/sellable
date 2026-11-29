@@ -79,7 +79,7 @@ def signed_headers(url, method, body, agent_key, hmac_secret, agent_id, context=
         body_hash, hashlib.sha256(agent_key.encode("utf-8")).hexdigest(),
         *context_values,
     )
-    canonical = bytearray(b"SELLABLE-AGENT-REQUEST\\0v2\\0")
+    canonical = bytearray(b"SELLABLE-AGENT-REQUEST\0v2\0")
     for field in fields:
         value = field.encode("utf-8")
         canonical.extend(len(value).to_bytes(4, "big"))
