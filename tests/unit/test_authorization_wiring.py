@@ -388,6 +388,47 @@ def test_checkout_order_rejects_delegation_for_another_agent(
     ) is None
 
 
+
+def test_protocol_dispatch_binds_mcp_order_to_context_agent(
+    commerce_core: CommerceCore,
+) -> None:
+    from sellable.protocols.dispatch import ProtocolContext, ProtocolError, create_order
+
+    trace_id = _trace()
+    cart = commerce_core.create_cart(trace_id=trace_id)
+    cart = commerce_core.cart_add_item(
+        cart.cart_id,
+        "AUDIO-CASE-01",
+        1,
+        expected_version=1,
+        trace_id=trace_id,
+    )
+    cart = commerce_core.cart_start_checkout(
+        cart.cart_id, expected_version=2, trace_id=trace_id
+    )
+    checkout = commerce_core.create_checkout(cart.cart_id, trace_id=trace_id)
+    commerce_core.checkout_validate(checkout.checkout_id, trace_id=trace_id)
+    commerce_core.checkout_price(checkout.checkout_id, trace_id=trace_id)
+    authorized = commerce_core.checkout_authorize(
+        checkout.checkout_id, trace_id=trace_id
+    )
+    key = f"idem_mcp_agent_binding_{uuid4().hex}"
+
+    with pytest.raises(ProtocolError, match="AGENT_MISMATCH"):
+        create_order(
+            commerce_core,
+            None,
+            ProtocolContext(protocol="mcp", trace_id=trace_id, agent_id="presenting_agent"),
+            checkout_id=authorized.checkout_id,
+            intent=_intent().model_copy(update={"buyer_agent_id": "spoofed_agent"}),
+            idempotency_key=key,
+        )
+
+    assert commerce_core.order_repo.for_idempotency_key(
+        commerce_core.merchant_scope, key
+    ) is None
+
+
 # --- Outbox (§27) --------------------------------------------------------------
 
 
