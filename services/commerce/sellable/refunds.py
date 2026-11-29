@@ -156,23 +156,32 @@ class RefundService:
                     "Razorpay marked a locally recorded refund payment as uncaptured"
                 )
             provider_order_id = payment_entity.get("order_id")
-            if provider_order_id is not None and not isinstance(provider_order_id, str):
-                raise ValueError("Auto-refund payment order ID is invalid")
-            local_order = (
-                self.commerce.order_repo.for_provider(
-                    provider_order_id=provider_order_id
-                )
-                if provider_order_id
-                else None
-            )
-            if local_order is not None and local_order.status in {
-                OrderStatus.PAID,
-                OrderStatus.FULFILLED,
-                OrderStatus.REFUNDED,
-            }:
+            if not isinstance(provider_order_id, str) or not provider_order_id:
                 raise UnexpectedOrderStateError(
-                    "Razorpay auto-refund contradicts a locally captured order"
+                    "Razorpay auto-refund has no provider order ID for reconciliation"
                 )
+            local_order = self.commerce.order_repo.for_provider(
+                provider_order_id=provider_order_id
+            )
+            if local_order is not None:
+                local_refunds = repo.for_order(
+                    local_order.merchant_id, local_order.order_id
+                )
+                if any(
+                    item.provider_payment_id == provider_payment_id
+                    for item in local_refunds
+                ):
+                    raise UnexpectedOrderStateError(
+                        "Razorpay auto-refund conflicts with a local refund request"
+                    )
+                if local_order.status in {
+                    OrderStatus.PAID,
+                    OrderStatus.FULFILLED,
+                    OrderStatus.REFUNDED,
+                }:
+                    raise UnexpectedOrderStateError(
+                        "Razorpay auto-refund contradicts a locally captured order"
+                    )
             logger.info("Acknowledged Razorpay auto-refund for an uncaptured payment")
             return {
                 "status": "ignored",
