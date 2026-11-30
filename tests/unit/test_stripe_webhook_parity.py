@@ -122,6 +122,7 @@ def succeeded_payload(order_id: str, *, payment_id="pi_stripe_01", amount=ORDER_
             "object": {
                 "id": payment_id,
                 "amount_received": amount,
+                "currency": "inr",
                 "metadata": {"local_order_id": order_id},
             }
         },
@@ -186,6 +187,85 @@ def test_stripe_amount_mismatch_does_not_burn_delivery_key(commerce_core):
 
     good_body, good_sig = signed(succeeded_payload(order.order_id))
     settled = payments.handle_stripe_webhook(good_body, good_sig, stripe_adapter=adapter)
+    assert settled is not None and settled.status is PaymentStatus.CAPTURED
+    assert commerce_core.get_order(order.order_id).status is OrderStatus.PAID
+
+
+@pytest.mark.parametrize("amount", [True, ORDER_TOTAL + 0.9, str(ORDER_TOTAL)])
+def test_stripe_succeeded_rejects_coerced_amounts(commerce_core, amount):
+    order, payments = create_pending_order(
+        commerce_core, f"idem_stripe_bad_amount_{type(amount).__name__}"
+    )
+    body, signature = signed(succeeded_payload(order.order_id, amount=amount))
+
+    result = payments.handle_stripe_webhook(
+        body, signature, stripe_adapter=stripe_adapter()
+    )
+
+    assert result is not None and result.status is PaymentStatus.PAYMENT_PENDING
+    assert commerce_core.get_order(order.order_id).status is OrderStatus.PAYMENT_PENDING
+    assert "webhook.amount_mismatch" in ledger_actions(commerce_core, order.trace_id)
+
+
+def test_stripe_succeeded_requires_actual_received_amount(commerce_core):
+    order, payments = create_pending_order(commerce_core, "idem_stripe_no_received_amount")
+    payload = succeeded_payload(order.order_id)
+    del payload["data"]["object"]["amount_received"]
+    # The requested amount is not evidence that funds were captured.
+    payload["data"]["object"]["amount"] = ORDER_TOTAL
+    body, signature = signed(payload)
+
+    result = payments.handle_stripe_webhook(
+        body, signature, stripe_adapter=stripe_adapter()
+    )
+
+    assert result is not None and result.status is PaymentStatus.PAYMENT_PENDING
+    assert commerce_core.get_order(order.order_id).status is OrderStatus.PAYMENT_PENDING
+    assert "webhook.amount_mismatch" in ledger_actions(commerce_core, order.trace_id)
+
+
+@pytest.mark.parametrize("currency", [None, "", 0, False, {}, []])
+def test_stripe_succeeded_requires_explicit_inr_currency(commerce_core, currency):
+    order, payments = create_pending_order(
+        commerce_core, f"idem_stripe_bad_currency_{type(currency).__name__}"
+    )
+    payload = succeeded_payload(order.order_id)
+    if currency is None:
+        del payload["data"]["object"]["currency"]
+    else:
+        payload["data"]["object"]["currency"] = currency
+    body, signature = signed(payload)
+
+    result = payments.handle_stripe_webhook(
+        body, signature, stripe_adapter=stripe_adapter()
+    )
+
+    assert result is not None and result.status is PaymentStatus.PAYMENT_PENDING
+    assert commerce_core.get_order(order.order_id).status is OrderStatus.PAYMENT_PENDING
+    assert "webhook.currency_mismatch" in ledger_actions(commerce_core, order.trace_id)
+
+
+def test_corrected_stripe_currency_event_is_not_deduplicated(commerce_core):
+    order, payments = create_pending_order(
+        commerce_core, "idem_stripe_currency_correction"
+    )
+    adapter = stripe_adapter()
+    malformed = succeeded_payload(order.order_id)
+    del malformed["data"]["object"]["currency"]
+    bad_body, bad_signature = signed(malformed)
+
+    pending = payments.handle_stripe_webhook(
+        bad_body, bad_signature, stripe_adapter=adapter
+    )
+
+    assert pending is not None and pending.status is PaymentStatus.PAYMENT_PENDING
+    assert commerce_core.get_order(order.order_id).status is OrderStatus.PAYMENT_PENDING
+
+    corrected_body, corrected_signature = signed(succeeded_payload(order.order_id))
+    settled = payments.handle_stripe_webhook(
+        corrected_body, corrected_signature, stripe_adapter=adapter
+    )
+
     assert settled is not None and settled.status is PaymentStatus.CAPTURED
     assert commerce_core.get_order(order.order_id).status is OrderStatus.PAID
 
