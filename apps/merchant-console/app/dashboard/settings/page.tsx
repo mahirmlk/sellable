@@ -371,7 +371,7 @@ export default function SettingsPage() {
               </button>
             </div>
             <p className="text-[12px] leading-relaxed text-neutral-500">
-              Checkout requires the buyer's two-letter destination state and six-digit pincode. The backend calculates tax and shipping; agent-supplied totals and merchant origin are rejected.
+              Checkout requires the buyer&apos;s two-letter destination state and six-digit pincode. The backend calculates tax and shipping; agent-supplied totals and merchant origin are rejected.
             </p>
             {demoMode && <p className="mt-2 text-[12px] text-amber-700">Demo mode uses a fixed sample origin. Changes are disabled and are not saved.</p>}
             {taxOriginMessage && <p role="status" className="mt-2 text-[12px] text-neutral-600">{taxOriginMessage}</p>}
