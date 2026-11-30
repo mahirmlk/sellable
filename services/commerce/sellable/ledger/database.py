@@ -299,6 +299,7 @@ class MerchantRecord(Base):
 
     merchant_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
+    tax_origin_state: Mapped[str | None] = mapped_column(String(2), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
@@ -1266,6 +1267,7 @@ _LEDGER_ATTRIBUTION_COLUMNS: tuple[tuple[str, str], ...] = (
 _LATE_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     "ledger_events": _LEDGER_ATTRIBUTION_COLUMNS,
     "notifications": (("dedupe_key", "VARCHAR(160)"),),
+    "merchants": (("tax_origin_state", "VARCHAR(2)"),),
     "catalog_products": (
         ("reserved_stock", "INTEGER NOT NULL DEFAULT 0"),
         ("committed_stock", "INTEGER NOT NULL DEFAULT 0"),

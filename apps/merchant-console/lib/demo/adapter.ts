@@ -262,7 +262,10 @@ function connectors(): ConnectorView[] {
 // --- Store / health / discovery ---
 
 export async function getStore(): Promise<StoreInfo> {
-  return clone(getFixtures().store) as StoreInfo;
+  return {
+    ...(clone(getFixtures().store) as StoreInfo),
+    tax_origin_state: "KA",
+  };
 }
 
 export async function onboardMerchant(): Promise<StoreInfo> {

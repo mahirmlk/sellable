@@ -15,6 +15,7 @@ from sellable.contracts import IntentMandate, utc_now
 from sellable.core import CommerceCore
 from sellable.ledger.database import Base
 from sellable.ledger.service import LedgerRepository
+from sellable.repositories import MerchantRepository
 
 
 AGENT_KEY = "sellable_demo_key_001"
@@ -29,7 +30,11 @@ def commerce_core() -> CommerceCore:
         poolclass=StaticPool,
     )
     Base.metadata.create_all(engine)
-    return CommerceCore.from_seed(LedgerRepository(engine), engine=engine)
+    core = CommerceCore.from_seed(LedgerRepository(engine), engine=engine)
+    merchants = MerchantRepository(engine=engine)
+    merchants.create(core.merchant_scope, "Test merchant")
+    merchants.set_tax_origin_state(core.merchant_scope, "KA")
+    return core
 
 
 def _client(commerce_core: CommerceCore) -> TestClient:
@@ -160,7 +165,6 @@ def test_canonical_commerce_flow(commerce_core: CommerceCore) -> None:
             "/commerce/checkout/authorize",
             json={
                 "checkout_id": checkout_id,
-                "merchant_state": "KA",
                 "customer_state": "KA",
                 "shipping_method": "standard",
                 "pincode": "560001",
@@ -426,8 +430,6 @@ def test_mcp_bridge(commerce_core: CommerceCore) -> None:
     [
         ("/commerce/quotes/negotiate", {"quote_id": "quo_unknown", "proposed_total_paise": None}, "proposed_total_paise"),
         ("/commerce/refunds/requests", {"order_id": "ord_unknown", "amount_paise": None, "reason": "test"}, "amount_paise"),
-        ("/commerce/checkout/authorize", {"checkout_id": "chk_unknown", "tax_total_paise": None}, "tax_total_paise"),
-        ("/commerce/checkout/authorize", {"checkout_id": "chk_unknown", "shipping_total_paise": None}, "shipping_total_paise"),
     ],
 )
 def test_rest_money_fields_reject_coerced_integers(

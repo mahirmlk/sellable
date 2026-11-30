@@ -180,6 +180,18 @@ def test_column_migration_adds_attribution_columns() -> None:
         )
         connection.execute(
             text(
+                "CREATE TABLE merchants (merchant_id VARCHAR(64) PRIMARY KEY, "
+                "name VARCHAR(120) NOT NULL, created_at DATETIME NOT NULL)"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO merchants (merchant_id, name, created_at) "
+                "VALUES ('mrc_legacy', 'Legacy merchant', CURRENT_TIMESTAMP)"
+            )
+        )
+        connection.execute(
+            text(
                 "INSERT INTO ledger_events (event_id, trace_id, timestamp, actor, "
                 "action, inputs_json, output_json, policy_refs_json, flags_json) "
                 "VALUES ('evt_old', 'trc_old', CURRENT_TIMESTAMP, 'human', "
@@ -193,12 +205,21 @@ def test_column_migration_adds_attribution_columns() -> None:
         "resource_id", "risk_ref", "authorization_ref", "reason_code",
     ):
         assert column in names, column
+    merchant_columns = {
+        c["name"] for c in inspect(engine).get_columns("merchants")
+    }
+    assert "tax_origin_state" in merchant_columns
     # The legacy row survived and remains readable through the repository.
     with engine.begin() as connection:
         count = connection.execute(
             text("SELECT COUNT(*) FROM ledger_events WHERE event_id = 'evt_old'")
         ).scalar()
     assert count == 1
+    with engine.begin() as connection:
+        merchant_count = connection.execute(
+            text("SELECT COUNT(*) FROM merchants WHERE merchant_id = 'mrc_legacy'")
+        ).scalar()
+    assert merchant_count == 1
 
 
 def test_new_records_carry_columns_end_to_end(commerce_core: CommerceCore) -> None:

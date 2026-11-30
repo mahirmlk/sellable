@@ -272,14 +272,24 @@ def create_checkout(
 def authorize_checkout_pipeline(
     core, sessions, ctx: ProtocolContext, *, checkout_id: str,
     coupon_code=None, channel: str = "agent",
-    tax_total_paise: int = 0, shipping_total_paise: int = 0,
-    merchant_state=None, customer_state=None,
-    shipping_method=None, pincode: str = "",
+    customer_state: str, shipping_method=None, pincode: str,
 ):
     """Drive validate → price → authorize in one canonical call (§17.3).
-    Tax/shipping apply deterministically when a destination is supplied."""
+    A complete destination is mandatory; taxes and shipping are computed
+    server-side from owner configuration and the buyer's destination."""
     require_capability(sessions, core, ctx, "checkout.authorize")
     authorize_scope(core, ctx, OperationScope.CHECKOUT_WRITE)
+    if not pincode or not customer_state:
+        raise ProtocolError(
+            422, "CHECKOUT_DESTINATION_REQUIRED",
+            "destination pincode and state are required for checkout pricing",
+        )
+    merchant = core.merchant_repo.get(core.merchant_scope)
+    if merchant is None or not merchant.tax_origin_state:
+        raise ProtocolError(
+            409, "MERCHANT_TAX_ORIGIN_REQUIRED",
+            "merchant owner must configure a tax origin state before checkout",
+        )
     try:
         core.checkout_validate(checkout_id, trace_id=ctx.trace_id)
         core.checkout_price(
@@ -287,21 +297,17 @@ def authorize_checkout_pipeline(
             trace_id=ctx.trace_id,
             coupon_code=coupon_code,
             channel=channel,
-            tax_total_paise=tax_total_paise,
-            shipping_total_paise=shipping_total_paise,
         )
-        if pincode or merchant_state or customer_state:
-            from sellable.contracts import ShippingMethod as _Method
+        from sellable.contracts import ShippingMethod as _Method
 
-            method = _Method(shipping_method) if shipping_method else _Method.STANDARD
-            core.checkout_apply_tax_shipping(
-                checkout_id,
-                trace_id=ctx.trace_id,
-                merchant_state=merchant_state,
-                customer_state=customer_state,
-                method=method,
-                pincode=pincode,
-            )
+        method = _Method(shipping_method) if shipping_method else _Method.STANDARD
+        core.checkout_apply_tax_shipping(
+            checkout_id,
+            trace_id=ctx.trace_id,
+            customer_state=customer_state,
+            method=method,
+            pincode=pincode,
+        )
         return core.checkout_authorize(checkout_id, trace_id=ctx.trace_id)
     except ProtocolError:
         raise

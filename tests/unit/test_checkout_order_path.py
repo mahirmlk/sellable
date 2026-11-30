@@ -25,7 +25,11 @@ from sellable.contracts import (
 from sellable.core import CommerceCore
 from sellable.ledger.database import Base, CatalogProductRecord, InventoryReservationRecord
 from sellable.ledger.service import LedgerRepository
-from sellable.repositories import CatalogRepository, InsufficientStockError
+from sellable.repositories import (
+    CatalogRepository,
+    InsufficientStockError,
+    MerchantRepository,
+)
 
 
 @pytest.fixture
@@ -36,7 +40,11 @@ def commerce_core() -> CommerceCore:
         poolclass=StaticPool,
     )
     Base.metadata.create_all(engine)
-    return CommerceCore.from_seed(LedgerRepository(engine), engine=engine)
+    core = CommerceCore.from_seed(LedgerRepository(engine), engine=engine)
+    merchants = MerchantRepository(engine=engine)
+    merchants.create(core.merchant_scope, "Test merchant")
+    merchants.set_tax_origin_state(core.merchant_scope, "KA")
+    return core
 
 
 def _trace() -> str:
@@ -79,7 +87,6 @@ def test_canonical_path_with_tax_and_shipping(commerce_core: CommerceCore) -> No
     taxed = commerce_core.checkout_apply_tax_shipping(
         checkout.checkout_id,
         trace_id=trace_id,
-        merchant_state="KA",
         customer_state="KA",
         method=ShippingMethod.STANDARD,
         pincode="560001",
@@ -388,6 +395,72 @@ def test_inventory_source_acknowledgement_is_owner_only_and_idempotent(
             )
             denied = client.post(path)
             assert denied.status_code == 403, denied.text
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_tax_origin_setting_is_owner_only_and_persisted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timezone
+    from sellable import main as main_module
+    from sellable.main import app, get_merchant_session
+    from sellable.merchant_auth import MerchantSession
+
+    class FakeRecord:
+        merchant_id = "mrc_tax_origin_test"
+        name = "Tax origin test"
+        created_at = datetime.now(timezone.utc)
+        tax_origin_state = None
+
+    record = FakeRecord()
+
+    class FakeMerchantRepository:
+        def get(self, merchant_id: str):
+            return record if merchant_id == record.merchant_id else None
+
+        def set_tax_origin_state(self, merchant_id: str, state: str):
+            if merchant_id != record.merchant_id:
+                return None
+            record.tax_origin_state = state.strip().upper()
+            return record
+
+    class FakeCore:
+        def _record(self, **entry) -> None:
+            assert entry["action"] == "merchant.tax_origin_updated"
+            assert entry["output"] == {"tax_origin_state": "KA"}
+
+    monkeypatch.setattr(
+        main_module, "MerchantRepository", lambda: FakeMerchantRepository()
+    )
+    monkeypatch.setattr(main_module, "merchant_core", lambda _session: FakeCore())
+    app.dependency_overrides[get_merchant_session] = lambda: MerchantSession(
+        merchant_id=record.merchant_id,
+        auth_user_id="usr_tax_origin_owner",
+        role="owner",
+    )
+    try:
+        with TestClient(app) as client:
+            saved = client.put("/console/store/tax-origin", json={"state": "ka"})
+            assert saved.status_code == 200, saved.text
+            assert saved.json()["tax_origin_state"] == "KA"
+            invalid_state = client.put(
+                "/console/store/tax-origin", json={"state": "ZZ"}
+            )
+            assert invalid_state.status_code == 422, invalid_state.text
+            assert record.tax_origin_state == "KA"
+            store = client.get("/console/store")
+            assert store.status_code == 200, store.text
+            assert store.json()["tax_origin_state"] == "KA"
+
+            app.dependency_overrides[get_merchant_session] = lambda: MerchantSession(
+                merchant_id=record.merchant_id,
+                auth_user_id="usr_tax_origin_member",
+                role="member",
+            )
+            denied = client.put("/console/store/tax-origin", json={"state": "MH"})
+            assert denied.status_code == 403, denied.text
+            assert record.tax_origin_state == "KA"
     finally:
         app.dependency_overrides.clear()
 

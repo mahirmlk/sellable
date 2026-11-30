@@ -153,7 +153,7 @@ POST /commerce/quotes                  # snapshot a bounded offer
 POST /commerce/quotes/negotiate        # propose within floor/round bounds
 POST /commerce/promotions/evaluate     # deterministic eligibility + stacking
 POST /commerce/checkout                # lock cart → checkout session
-POST /commerce/checkout/authorize      # validate → price → risk → authorize
+POST /commerce/checkout/authorize      # destination required; server computes tax + shipping
 POST /commerce/orders                  # {checkout_id, intent, idempotency_key}
 GET  /commerce/orders/{id}             # authoritative state + payment ref
 POST /commerce/returns                 # settled orders only
@@ -167,6 +167,12 @@ validation and authorization even if the originating quote later expires.
 
 Every canonical path is mirrored under `/v1/*` (e.g.
 `POST /v1/commerce/cart`) — same implementation, versioned address.
+
+Before accepting checkout, a merchant owner must configure the store's GST
+origin with `PUT /console/store/tax-origin` and `{"state":"KA"}` (two-letter
+state code). The buyer agent supplies only `customer_state`, six-digit
+`pincode`, and an optional shipping method to checkout authorization. Merchant
+origin, tax totals, and shipping totals are never accepted from the agent.
 
 Money moves only after a signed provider webhook; the webhook uses Razorpay's
 provider signature, not agent HMAC:

@@ -105,6 +105,21 @@ class MerchantRepository:
             session.commit()
             return record
 
+    def set_tax_origin_state(
+        self, merchant_id: str, state: str
+    ) -> MerchantRecord | None:
+        """Persist the owner-configured origin used for authoritative GST."""
+        from sellable.tax import normalize_indian_state_code
+
+        normalized = normalize_indian_state_code(state, label="tax origin state")
+        with Session(self._engine, expire_on_commit=False) as session:
+            record = session.get(MerchantRecord, merchant_id)
+            if record is None:
+                return None
+            record.tax_origin_state = normalized
+            session.commit()
+            return record
+
 
 class AgentApiKeyRepository:
     """Merchant-issued agent API keys (hash-only storage, soft revoke)."""

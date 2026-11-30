@@ -133,12 +133,11 @@ def list_tools() -> list[dict[str, object]]:
                     "checkout_id": str_field,
                     "coupon_code": str_field,
                     "channel": str_field,
-                    "merchant_state": str_field,
                     "customer_state": str_field,
                     "shipping_method": str_field,
                     "pincode": str_field,
                 },
-                "required": ["checkout_id"],
+                "required": ["checkout_id", "customer_state", "pincode"],
             },
         },
         {
@@ -247,7 +246,7 @@ _TOOL_FN = {
     "checkout_authorize": lambda core, sessions, ctx, a: dispatch.authorize_checkout_pipeline(
         core, sessions, ctx, checkout_id=a["checkout_id"],
         coupon_code=a.get("coupon_code"), channel=a.get("channel") or "agent",
-        merchant_state=a.get("merchant_state"), customer_state=a.get("customer_state"),
+        customer_state=a["customer_state"],
         shipping_method=a.get("shipping_method"), pincode=a.get("pincode") or "",
     ),
     "order_create": lambda core, sessions, ctx, a: dispatch.create_order(
