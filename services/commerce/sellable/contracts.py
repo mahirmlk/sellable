@@ -7,7 +7,7 @@ from enum import StrEnum
 from typing import Annotated, Any
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 
 def utc_now() -> datetime:
@@ -18,8 +18,8 @@ def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid4().hex}"
 
 
-Paise = Annotated[int, Field(ge=0, description="Integer paise; never a float.")]
-PositivePaise = Annotated[int, Field(gt=0, description="Positive integer paise.")]
+Paise = Annotated[StrictInt, Field(ge=0, description="Integer paise; never a float.")]
+PositivePaise = Annotated[StrictInt, Field(gt=0, description="Positive integer paise.")]
 
 
 class StrictModel(BaseModel):
@@ -1015,7 +1015,7 @@ class OrderCreateRequest(StrictModel):
         default=None, max_length=128, pattern=r"^trc_[0-9a-f]{32}$"
     )
     requested_sku: str | None = Field(default=None, max_length=64)
-    buyer_offer_paise: int | None = Field(default=None, gt=0)
+    buyer_offer_paise: PositivePaise | None = None
     # Checkout must re-evaluate the SAME negotiated quote the seller returned:
     # without quantity the order path silently requotes at quantity 1 / list
     # price and the persisted order diverges from the displayed cart.
@@ -1072,7 +1072,7 @@ class ChatMessage(StrictModel):
 class CheckoutSessionUpsert(StrictModel):
     session_id: str | None = Field(default=None, max_length=64)
     buyer_ref: str = Field(default="human_chat", min_length=1, max_length=128)
-    budget_paise: int | None = Field(default=None, ge=0)
+    budget_paise: Paise | None = None
     message: str | None = Field(default=None, max_length=2000)
     trace_id: str | None = Field(
         default=None, max_length=128, pattern=r"^trc_[0-9a-f]{32}$"
@@ -1149,7 +1149,7 @@ class RefundCreateRequest(StrictModel):
     order_id: str = Field(min_length=1, max_length=128)
     reason: str = Field(default="merchant_initiated", min_length=1, max_length=500)
     # Partial refunds keep the order PAID; a full refund settles it REFUNDED.
-    amount_paise: int | None = Field(default=None, gt=0)
+    amount_paise: PositivePaise | None = None
     # Client-supplied idempotency; when absent the server derives a
     # deterministic key per (order, amount) so retries never double-refund.
     idempotency_key: str | None = Field(default=None, min_length=16, max_length=256)
@@ -1190,7 +1190,7 @@ class BuyerMission(StrictModel):
     # which made the A2A negotiation loop structurally impossible.
     requested_sku: str | None = Field(default=None, max_length=64)
     quantity: int = Field(default=1, ge=1, le=100)
-    buyer_offer_paise: int | None = Field(default=None, gt=0)
+    buyer_offer_paise: PositivePaise | None = None
 
 
 class Order(StrictModel):
