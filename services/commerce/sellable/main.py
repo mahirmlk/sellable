@@ -298,29 +298,37 @@ _MAINTENANCE_LAST_ERROR: str | None = None
 def _maintenance_tick() -> bool:
     """Run one expiry/outbox sweep and report whether every merchant succeeded."""
     _drain_bus_best_effort()
-    merchants = MerchantRepository().list_all(limit=1000)
+    merchant_repo = MerchantRepository()
     failed = False
-    for record in merchants:
-        merchant_id = record.merchant_id
-        try:
-            core = registry.get(merchant_id)
-            core.cart_service.expire_due(merchant_id)
-            core.checkout_service.expire_due(merchant_id)
-            core.expire_stale_unpaid_orders(
-                expire_payment_order=lambda order_id, scoped_core: (
-                    payment_service.cancel_provider_link_for_expiry(
-                        order_id, commerce=scoped_core
+    after_merchant_id = None
+    while True:
+        merchants = merchant_repo.list_page(
+            limit=100, after_merchant_id=after_merchant_id
+        )
+        if not merchants:
+            break
+        for record in merchants:
+            merchant_id = record.merchant_id
+            try:
+                core = registry.get(merchant_id)
+                core.cart_service.expire_due(merchant_id)
+                core.checkout_service.expire_due(merchant_id)
+                core.expire_stale_unpaid_orders(
+                    expire_payment_order=lambda order_id, scoped_core: (
+                        payment_service.cancel_provider_link_for_expiry(
+                            order_id, commerce=scoped_core
+                        )
                     )
                 )
-            )
-            session_service.expire_due(merchant_id)
-        except Exception as error:  # noqa: BLE001 — sweeps never kill the worker
-            failed = True
-            logger.warning(
-                "Maintenance sweep failed for %s (%s)",
-                merchant_id,
-                type(error).__name__,
-            )
+                session_service.expire_due(merchant_id)
+            except Exception as error:  # noqa: BLE001 — sweeps never kill the worker
+                failed = True
+                logger.warning(
+                    "Maintenance sweep failed for %s (%s)",
+                    merchant_id,
+                    type(error).__name__,
+                )
+        after_merchant_id = merchants[-1].merchant_id
     return failed
 
 
