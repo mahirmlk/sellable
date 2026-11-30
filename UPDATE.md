@@ -146,7 +146,7 @@ The exact page names may be adapted to the existing product, but the flow should
 3. **Catalog setup** — choose how products will be added: create/import catalog data, connect a supported source, or continue setup and finish catalog configuration later. Real mode must use the merchant's actual catalog records; demo mode should begin with curated sample catalog data.
 4. **Selling rules** — configure or review allowed selling behavior, approval requirements, discount/negotiation limits, and other basic merchant policies. In demo mode, provide plausible editable examples stored only in the demo environment.
 5. **Seller and service agents** — explain/configure the merchant-side Seller Agent and Customer Service Agent using the existing product's available settings. Do not create a Buyer Agent inside SELLABLE.
-6. **Payments and fulfillment** — collect or link the production settings required for live sales. If information or verification is incomplete, allow the user to save progress where appropriate but clearly show that live transactions are not ready. Demo mode uses non-live examples and sandbox-only behavior.
+6. **Payments and fulfillment** — this release supports Razorpay Test Mode only. Collect or link the sandbox settings required for test checkout. If information or verification is incomplete, allow the user to save progress where appropriate and clearly show which sandbox checks remain. Never imply that passing readiness checks enables live transactions.
 7. **Review and finish** — summarize choices, show outstanding setup requirements, and take the user to the appropriate dashboard.
 
 ### Onboarding behavior

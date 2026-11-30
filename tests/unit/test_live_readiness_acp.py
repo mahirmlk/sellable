@@ -152,7 +152,7 @@ def test_non_development_rejects_non_razorpay_payment_rails():
             build_provider(Settings(environment=environment), "stripe")
 
 
-# --- Readiness evidence + live blockers ------------------------------------
+# --- Readiness evidence + sandbox blockers ---------------------------------
 
 
 def test_readiness_reports_evidence_and_blockers(isolated_env, monkeypatch):
@@ -174,6 +174,9 @@ def test_readiness_reports_evidence_and_blockers(isolated_env, monkeypatch):
         assert body["evidence"]["provider"] == "razorpay"
         assert body["evidence"]["payment_credentials_valid"] is True
         assert body["evidence"]["webhook_last_verified_at"] is None
+        assert "payment_health" not in body["sandbox_blockers"]
+        # Compatibility alias for existing API clients.
+        assert body["live_blockers"] == body["sandbox_blockers"]
         assert "payment_health" not in body["live_blockers"]
     finally:
         main_module.settings = original
@@ -198,6 +201,8 @@ def test_readiness_flags_invalid_credentials(isolated_env, monkeypatch):
         body = r.json()
         assert body["checks"]["payment_health"] is False
         assert body["evidence"]["payment_credentials_valid"] is False
+        assert "payment_health" in body["sandbox_blockers"]
+        assert body["live_blockers"] == body["sandbox_blockers"]
         assert "payment_health" in body["live_blockers"]
     finally:
         main_module.settings = original

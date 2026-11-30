@@ -913,14 +913,16 @@ class PaymentService:
         if attempt is None:
             attempt = self._rebuild_attempt(local_order)
 
-        try:
-            raw_amount = entity.get("amount_received", entity.get("amount"))
-            event_amount = None if raw_amount is None else int(raw_amount)
-        except (TypeError, ValueError):
-            event_amount = None
+        # A succeeded PaymentIntent must report the amount actually captured.
+        # Do not fall back to the requested amount or coerce untrusted JSON
+        # values (bools, floats, and strings) into paise.
+        raw_amount = entity.get("amount_received")
+        event_amount = raw_amount if type(raw_amount) is int else None
+        raw_currency = entity.get("currency")
         delivery_key = (
             f"stripe:{event_type}:{provider_payment_id or local_order.order_id}"
-            f":{event_amount}"
+            f":{json.dumps(raw_amount, sort_keys=True, separators=(',', ':'))}"
+            f":{json.dumps(raw_currency, sort_keys=True, separators=(',', ':'))}"
         )
         if not core.ledger.claim_delivery(delivery_key):
             if local_order.status is OrderStatus.PAID:
@@ -952,7 +954,7 @@ class PaymentService:
                     action="webhook.amount_mismatch",
                     inputs={"event": event_type, "provider_payment_id": provider_payment_id},
                     output={
-                        "provider_amount_paise": entity.get("amount_received", entity.get("amount")),
+                        "provider_amount_paise": raw_amount,
                         "order_amount_paise": local_order.amount_paise,
                     },
                     provider_ref=provider_payment_id,
@@ -963,8 +965,11 @@ class PaymentService:
                     actor=LedgerActor.STRIPE,
                 )
                 return attempt
-            event_currency = entity.get("currency")
-            if event_currency is not None and str(event_currency).upper() != "INR":
+            event_currency = raw_currency
+            if (
+                not isinstance(event_currency, str)
+                or event_currency.upper() != "INR"
+            ):
                 # §45 payment invariants: currency must match (Stripe reports
                 # it lowercase); a foreign-currency intent never settles.
                 self._record(

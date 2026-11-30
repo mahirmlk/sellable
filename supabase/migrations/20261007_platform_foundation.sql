@@ -1,4 +1,4 @@
--- Phase 1b platform-foundation tables (SELLABLE_ARCHITECTURE.md §38).
+-- Phase 1b platform-foundation tables (architecture.md §38).
 --
 -- New tables (created by SQLAlchemy Base.metadata.create_all; this file
 -- sets the Supabase posture to match all earlier migrations):

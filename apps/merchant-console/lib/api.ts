@@ -1782,6 +1782,8 @@ export interface ReadinessView {
     payment_credentials_valid: boolean;
     webhook_last_verified_at: string | null;
   } | null;
+  sandbox_blockers?: string[];
+  /** @deprecated Use sandbox_blockers; retained for older API clients. */
   live_blockers?: string[];
 }
 

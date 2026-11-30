@@ -477,7 +477,7 @@ The Orders page shows a truncation notice when the 500-row cap is hit
 | `/console/insights` · `/growth` | GET | Growth metrics (revenue counts PAID orders) |
 | `/console/policy` | GET/PUT | Read merchant policy / owner-only update (re-validates). GET reports `is_default: true` when no policy row exists yet (first-run defaults — review and save, not an error) |
 | `/console/onboarding/progress` | GET/PUT | Shared-wizard pointer: `{current_step, completed_steps[], data{}}`. GET returns the default first-step pointer (never 404); PUT validates step ids (unknown → 409) and merges per-step payloads. Tenant-scoped; demo mode never calls it (localStorage instead) |
-| `/console/onboarding/readiness` | GET | Readiness checks + `evidence` (`provider`, `payment_credentials_valid`, `webhook_last_verified_at`) + `live_blockers` (failing required checks gating live transactions). `payment_health` reflects validated credentials, not mere presence |
+| `/console/onboarding/readiness` | GET | Readiness checks + `evidence` (`provider`, `payment_credentials_valid`, `webhook_last_verified_at`) + `sandbox_blockers` (failing required checks for sandbox checkout). Live transactions are disabled; deprecated `live_blockers` is retained as a compatibility alias. `payment_health` reflects validated credentials, not mere presence |
 | `/catalog/products` | POST | Add a catalog product. SKU contract: `^[A-Z0-9-]+$`, max 64 chars (`contracts.py:93`); the catalog form validates client-side before POST (`app/dashboard/catalog/page.tsx:167-169`) |
 | `/agents/status` | GET | Agent + payment-rail health |
 | `/console/store` | GET | The authenticated merchant's own store record |

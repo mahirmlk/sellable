@@ -1,4 +1,4 @@
--- Phase 7 evaluation + sandbox (SELLABLE_ARCHITECTURE.md §30, §31).
+-- Phase 7 evaluation + sandbox (architecture.md §30, §31).
 --
 -- New tables (created by SQLAlchemy Base.metadata.create_all; this file
 -- sets the Supabase posture to match all earlier migrations):

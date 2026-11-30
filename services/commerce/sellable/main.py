@@ -323,29 +323,37 @@ _MAINTENANCE_LAST_ERROR: str | None = None
 def _maintenance_tick() -> bool:
     """Run one expiry/outbox sweep and report whether every merchant succeeded."""
     _drain_bus_best_effort()
-    merchants = MerchantRepository().list_all(limit=1000)
+    merchant_repo = MerchantRepository()
     failed = False
-    for record in merchants:
-        merchant_id = record.merchant_id
-        try:
-            core = registry.get(merchant_id)
-            core.cart_service.expire_due(merchant_id)
-            core.checkout_service.expire_due(merchant_id)
-            core.expire_stale_unpaid_orders(
-                expire_payment_order=lambda order_id, scoped_core: (
-                    payment_service.cancel_provider_link_for_expiry(
-                        order_id, commerce=scoped_core
+    after_merchant_id = None
+    while True:
+        merchants = merchant_repo.list_page(
+            limit=100, after_merchant_id=after_merchant_id
+        )
+        if not merchants:
+            break
+        for record in merchants:
+            merchant_id = record.merchant_id
+            try:
+                core = registry.get(merchant_id)
+                core.cart_service.expire_due(merchant_id)
+                core.checkout_service.expire_due(merchant_id)
+                core.expire_stale_unpaid_orders(
+                    expire_payment_order=lambda order_id, scoped_core: (
+                        payment_service.cancel_provider_link_for_expiry(
+                            order_id, commerce=scoped_core
+                        )
                     )
                 )
-            )
-            session_service.expire_due(merchant_id)
-        except Exception as error:  # noqa: BLE001 — sweeps never kill the worker
-            failed = True
-            logger.warning(
-                "Maintenance sweep failed for %s (%s)",
-                merchant_id,
-                type(error).__name__,
-            )
+                session_service.expire_due(merchant_id)
+            except Exception as error:  # noqa: BLE001 — sweeps never kill the worker
+                failed = True
+                logger.warning(
+                    "Maintenance sweep failed for %s (%s)",
+                    merchant_id,
+                    type(error).__name__,
+                )
+        after_merchant_id = merchants[-1].merchant_id
     return failed
 
 
@@ -1176,6 +1184,18 @@ def _require(body: dict, *fields: str) -> None:
         )
 
 
+def _require_json_integer(
+    value: object, field_name: str, *, minimum: int | None = None
+) -> int:
+    try:
+        return dispatch.require_json_integer(value, field_name, minimum=minimum)
+    except ProtocolError as error:
+        raise HTTPException(
+            status_code=error.status_code,
+            detail={"reason_code": error.reason_code, "detail": str(error)},
+        ) from error
+
+
 @app.post("/commerce/search", tags=["protocol-commerce"])
 @limiter.limit("60/minute")
 def commerce_search(
@@ -1243,7 +1263,8 @@ def commerce_recommendations(
     )
     return _protocol_call(
         dispatch.get_recommendations, commerce, session_service, ctx,
-        sku=str(body["sku"]), limit=int(body.get("limit") or 3),
+        sku=str(body["sku"]),
+        limit=_require_json_integer(body.get("limit", 3), "limit", minimum=1),
     )
 
 
@@ -1294,7 +1315,8 @@ def commerce_cart_items(
     return _protocol_call(
         dispatch.mutate_cart_item, commerce, session_service, ctx,
         cart_id=str(body["cart_id"]), op=str(body["op"]), sku=str(body["sku"]),
-        quantity=int(body["quantity"]), expected_version=int(body["expected_version"]),
+        quantity=_require_json_integer(body["quantity"], "quantity", minimum=1),
+        expected_version=_require_json_integer(body["expected_version"], "expected_version", minimum=1),
     )
 
 
@@ -1343,7 +1365,7 @@ def commerce_quote_negotiate(
     result = _protocol_call(
         dispatch.negotiate_quote, commerce, session_service, ctx,
         quote_id=str(body["quote_id"]),
-        proposed_total_paise=int(body["proposed_total_paise"]),
+        proposed_total_paise=_require_json_integer(body["proposed_total_paise"], "proposed_total_paise", minimum=1),
     )
     result["quote"] = _protocol_result(result["quote"])
     return result
@@ -1563,7 +1585,8 @@ def commerce_refund_request(
     )
     return _protocol_call(
         dispatch.request_refund, commerce, session_service, ctx,
-        order_id=str(body["order_id"]), amount_paise=int(body["amount_paise"]),
+        order_id=str(body["order_id"]),
+        amount_paise=_require_json_integer(body["amount_paise"], "amount_paise", minimum=1),
         reason=str(body["reason"]), return_id=body.get("return_id"),
     )
 
@@ -2143,12 +2166,84 @@ def commerce_exchange_create(
         exchange = core.request_exchange(
             str(body["return_id"]),
             str(body["replacement_sku"]),
-            int(body["replacement_quantity"]),
+            _require_json_integer(body["replacement_quantity"], "replacement_quantity", minimum=1),
             trace_id=trace_id,
         )
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return exchange.model_dump(mode="json")
+
+
+@app.post("/console/exchanges/{exchange_id}/decision", tags=["console"])
+@limiter.limit("30/minute")
+def console_exchange_decide(
+    request: Request,
+    exchange_id: str,
+    body: dict,
+    session: MerchantSession = Depends(get_merchant_session),
+    x_trace_id: str | None = Header(default=None),
+) -> dict:
+    """Owner approval durably reserves replacement inventory; rejection releases it."""
+    require_owner(session)
+    _require(body, "approve")
+    if type(body["approve"]) is not bool:
+        raise HTTPException(status_code=422, detail="approve must be a boolean")
+    core = merchant_core(session)
+    try:
+        exchange = core.decide_exchange(
+            exchange_id,
+            approve=body["approve"],
+            trace_id=resolve_trace_id(x_trace_id),
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return exchange.model_dump(mode="json")
+
+
+@app.post("/console/exchanges/{exchange_id}/fulfill", tags=["console"])
+@limiter.limit("30/minute")
+def console_exchange_fulfill(
+    request: Request,
+    exchange_id: str,
+    session: MerchantSession = Depends(get_merchant_session),
+    x_trace_id: str | None = Header(default=None),
+) -> dict:
+    """Record shipment only after its approved stock hold has been committed."""
+    require_owner(session)
+    core = merchant_core(session)
+    try:
+        exchange = core.fulfill_exchange(
+            exchange_id, trace_id=resolve_trace_id(x_trace_id)
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return exchange.model_dump(mode="json")
+
+
+@app.post("/console/exchanges/{exchange_id}/inventory/acknowledge", tags=["console"])
+@limiter.limit("30/minute")
+def console_acknowledge_exchange_inventory_source(
+    request: Request,
+    exchange_id: str,
+    session: MerchantSession = Depends(get_merchant_session),
+    x_trace_id: str | None = Header(default=None),
+) -> dict[str, object]:
+    """Clear committed replacement stock after the owner confirms source sync."""
+    require_owner(session)
+    core = merchant_core(session)
+    try:
+        skus = core.acknowledge_inventory_source_exchange(
+            exchange_id,
+            acknowledged_by=session.auth_user_id or "demo-owner",
+            trace_id=resolve_trace_id(x_trace_id),
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {
+        "status": "acknowledged" if skus else "already_acknowledged",
+        "exchange_id": exchange_id,
+        "skus": skus,
+    }
 
 
 @app.get("/refunds/{refund_id}", tags=["protocol-commerce"])
@@ -2503,8 +2598,9 @@ def console_onboarding_readiness(
     recorded on the onboarding row. ``payment_health`` reflects validated
     provider credentials (shape/mode checked locally, no network), not
     merely present strings; ``evidence`` carries observed state
-    (last verified webhook) and ``live_blockers`` names the failing
-    required checks that gate live transactions."""
+    (last verified webhook) and ``sandbox_blockers`` names the failing
+    required checks for sandbox checkout. Live transactions are disabled.
+    ``live_blockers`` remains as a deprecated compatibility alias."""
     from sellable.payments import provider_is_valid
     from sellable.repositories import SandboxRepository
 
@@ -2526,7 +2622,7 @@ def console_onboarding_readiness(
         )
     except Exception:  # noqa: BLE001 — evidence is informational, never fatal
         webhook_last_verified_at = None
-    live_blockers = sorted(
+    sandbox_blockers = sorted(
         check
         for check in (
             "catalog_completeness",
@@ -2546,7 +2642,8 @@ def console_onboarding_readiness(
             "payment_credentials_valid": payment_ok,
             "webhook_last_verified_at": webhook_last_verified_at,
         },
-        "live_blockers": live_blockers,
+        "sandbox_blockers": sandbox_blockers,
+        "live_blockers": sandbox_blockers,
     }
 
 
@@ -4973,7 +5070,7 @@ def console_buyer_run(
     """Run the reference AI buyer against the authenticated merchant's own store.
 
     .. deprecated::
-        Target architecture (``SELLABLE_ARCHITECTURE.md`` §7, §55) runs no
+        Target architecture (``architecture.md`` §7, §55) runs no
         Buyer Agent as a core component. Retained for demo/eval continuity
         during the revamp; frozen, no new features.
 

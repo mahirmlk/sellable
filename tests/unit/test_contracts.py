@@ -3,7 +3,14 @@ from datetime import timedelta
 import pytest
 from pydantic import ValidationError
 
-from sellable.contracts import CartItem, CartMandate, IntentMandate, Product, utc_now
+from sellable.contracts import (
+    CartItem,
+    CartMandate,
+    IntentMandate,
+    Product,
+    RefundCreateRequest,
+    utc_now,
+)
 
 
 def test_product_rejects_a_floor_above_list_price() -> None:
@@ -48,3 +55,25 @@ def test_cart_mandate_calculates_against_integer_paise_totals() -> None:
 
     assert cart.total_paise == 900
     assert utc_now() < utc_now() + timedelta(seconds=1)
+
+
+@pytest.mark.parametrize("invalid_amount", [True, 1.5, "500"])
+def test_refund_amount_requires_integer_paise(invalid_amount: object) -> None:
+    with pytest.raises(ValidationError):
+        RefundCreateRequest(order_id="ord_test", amount_paise=invalid_amount)
+
+
+@pytest.mark.parametrize("invalid_amount", [True, 1.5, "0"])
+def test_nonnegative_paise_rejects_coerced_values(invalid_amount: object) -> None:
+    item = CartItem(
+        sku="TEST-02", quantity=1, unit_price_paise=100, offered_price_paise=100
+    )
+    with pytest.raises(ValidationError):
+        CartMandate(
+            intent_ref="im_test",
+            items=[item],
+            subtotal_paise=100,
+            discount_paise=invalid_amount,
+            total_paise=100,
+            negotiation_round=0,
+        )

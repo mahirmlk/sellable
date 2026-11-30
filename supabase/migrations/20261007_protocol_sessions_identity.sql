@@ -1,4 +1,4 @@
--- Phase 5 protocol interoperability (SELLABLE_ARCHITECTURE.md §12, §15,
+-- Phase 5 protocol interoperability (architecture.md §12, §15,
 -- §38 agent_sessions/customer_identities family).
 --
 -- New tables (created by SQLAlchemy Base.metadata.create_all; this file

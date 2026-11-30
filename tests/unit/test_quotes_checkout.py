@@ -381,6 +381,58 @@ def test_checkout_with_accepted_quote_uses_negotiated_prices(
     assert authorized.grand_total_paise == 65_000
 
 
+def test_checkout_rejects_expired_accepted_quote(
+    commerce_core: CommerceCore,
+) -> None:
+    trace_id = _trace()
+    cart = _stocked_cart(commerce_core, trace_id)
+    quote = commerce_core.create_quote(cart.cart_id, trace_id=trace_id)
+    assert (
+        commerce_core.negotiate_quote(quote.quote_id, 65_000, trace_id=trace_id)
+        == QuoteNegotiationOutcome.ACCEPTED
+    )
+    accepted = commerce_core.quote_service.accept(
+        quote.quote_id, commerce_core.merchant_scope
+    )
+    commerce_core.quote_repo.save(
+        accepted.model_copy(update={"expires_at": utc_now() - timedelta(seconds=1)})
+    )
+
+    with pytest.raises(CheckoutError, match="accepted quote has expired"):
+        commerce_core.create_checkout(
+            cart.cart_id, trace_id=trace_id, quote_id=quote.quote_id
+        )
+
+
+def test_started_checkout_keeps_its_window_after_quote_expiry(
+    commerce_core: CommerceCore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace_id = _trace()
+    cart = _stocked_cart(commerce_core, trace_id)
+    quote = commerce_core.create_quote(cart.cart_id, trace_id=trace_id)
+    assert (
+        commerce_core.negotiate_quote(quote.quote_id, 65_000, trace_id=trace_id)
+        == QuoteNegotiationOutcome.ACCEPTED
+    )
+    accepted = commerce_core.quote_service.accept(
+        quote.quote_id, commerce_core.merchant_scope
+    )
+    now = utc_now()
+    commerce_core.quote_repo.save(
+        accepted.model_copy(update={"expires_at": now + timedelta(minutes=1)})
+    )
+    checkout = commerce_core.create_checkout(
+        cart.cart_id, trace_id=trace_id, quote_id=quote.quote_id
+    )
+
+    # The quote is now expired, but the checkout's own 30-minute window is live.
+    monkeypatch.setattr("sellable.checkout.utc_now", lambda: now + timedelta(minutes=2))
+    commerce_core.checkout_validate(checkout.checkout_id, trace_id=trace_id)
+    priced = commerce_core.checkout_price(checkout.checkout_id, trace_id=trace_id)
+
+    assert priced.grand_total_paise == 65_000
+
+
 def test_checkout_rejects_accepted_quote_after_catalog_price_changes(
     commerce_core: CommerceCore,
 ) -> None:

@@ -1,8 +1,10 @@
 # SELLABLE — End-to-End Agentic Commerce Platform Architecture
 
-**Status:** Target platform architecture  
+**Status:** Canonical architecture reference and implementation roadmap
 **Product:** SELLABLE  
-**Architecture intent:** Production-oriented agentic commerce infrastructure.
+**Architecture intent:** Sandbox-first agentic commerce infrastructure with deterministic authorization, payment, and audit boundaries.
+
+> **Release boundary:** The first release is Razorpay **Test Mode only**. Live payment credentials and real charges are unsupported. The backend is configured for Cloudflare Workers + Containers with Supabase PostgreSQL/Auth, but the staging end-to-end flow has not yet been verified. CI and local end-to-end tests use fake payment providers; they do not prove provider or deployment behavior. The default LLM provider is `mock`, and model output can only propose actions. The ACP endpoint is a disabled-by-default scaffold. Sections describing target phases or scaffolds are roadmap, not shipped capability.
 
 > **Core product thesis:** SELLABLE is the infrastructure layer that makes merchants understandable, trustworthy, discoverable, purchasable, and supportable by AI agents while keeping commerce state, authorization, risk, pricing, payments, and customer-impacting actions under deterministic control.
 
@@ -12,7 +14,7 @@
 
 # 1. Executive Summary
 
-SELLABLE is an **agentic commerce operating layer for merchants**.
+SELLABLE is an **agentic commerce operating layer for merchants**, currently released as a sandbox product.
 
 The platform has two kinds of intelligent participants that SELLABLE operates directly:
 

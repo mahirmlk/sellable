@@ -216,21 +216,22 @@ _TOOL_FN = {
         core, sessions, ctx, sku=a["sku"]
     ),
     "recommendations_get": lambda core, sessions, ctx, a: dispatch.get_recommendations(
-        core, sessions, ctx, sku=a["sku"], limit=int(a.get("limit") or 3)
+        core, sessions, ctx, sku=a["sku"], limit=dispatch.require_json_integer(a.get("limit", 3), "limit", minimum=1)
     ),
     "cart_create": lambda core, sessions, ctx, a: dispatch.create_cart(
         core, sessions, ctx, customer_id=a.get("customer_id")
     ),
     "cart_mutate": lambda core, sessions, ctx, a: dispatch.mutate_cart_item(
         core, sessions, ctx, cart_id=a["cart_id"], op=a["op"], sku=a["sku"],
-        quantity=int(a["quantity"]), expected_version=int(a["expected_version"]),
+        quantity=dispatch.require_json_integer(a["quantity"], "quantity", minimum=1),
+        expected_version=dispatch.require_json_integer(a["expected_version"], "expected_version", minimum=1),
     ),
     "quote_create": lambda core, sessions, ctx, a: dispatch.create_quote(
         core, sessions, ctx, cart_id=a["cart_id"]
     ),
     "quote_negotiate": lambda core, sessions, ctx, a: dispatch.negotiate_quote(
         core, sessions, ctx, quote_id=a["quote_id"],
-        proposed_total_paise=int(a["proposed_total_paise"]),
+        proposed_total_paise=dispatch.require_json_integer(a["proposed_total_paise"], "proposed_total_paise", minimum=1),
     ),
     "promotions_evaluate": lambda core, sessions, ctx, a: dispatch.evaluate_promotions(
         core, sessions, ctx, cart_id=a.get("cart_id"),
@@ -262,7 +263,8 @@ _TOOL_FN = {
     ),
     "refund_request": lambda core, sessions, ctx, a: dispatch.request_refund(
         core, sessions, ctx, order_id=a["order_id"],
-        amount_paise=int(a["amount_paise"]), reason=a["reason"],
+        amount_paise=dispatch.require_json_integer(a["amount_paise"], "amount_paise", minimum=1),
+        reason=a["reason"],
         return_id=a.get("return_id"),
     ),
     "support_create": lambda core, sessions, ctx, a: dispatch.create_support_case(

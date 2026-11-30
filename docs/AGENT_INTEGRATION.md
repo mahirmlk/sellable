@@ -142,7 +142,7 @@ expiry, approval mode). Send it as `X-Delegation-Id`:
 
 High-risk scopes (`payment:authorize`, `refund:request`) always need
 transaction-bound authorization — a standing delegation alone never
-suffices. See `SELLABLE_ARCHITECTURE.md` §14.
+suffices. See `architecture.md` §14.
 
 ## 6. Transact (canonical flow)
 
@@ -160,6 +160,10 @@ POST /commerce/returns                 # settled orders only
 POST /commerce/refunds/requests        # merchant-gated ask (never executes)
 POST /commerce/support/cases           # case-managed support
 ```
+
+Accepted quotes expire 30 minutes after creation. Start checkout before that
+deadline; after checkout creation, the checkout's own 30-minute window governs
+validation and authorization even if the originating quote later expires.
 
 Every canonical path is mirrored under `/v1/*` (e.g.
 `POST /v1/commerce/cart`) — same implementation, versioned address.

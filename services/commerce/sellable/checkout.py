@@ -517,6 +517,11 @@ class CheckoutService:
             raise CheckoutError("quote cart snapshot no longer matches the cart")
         if quote.status is not QuoteStatus.ACCEPTED:
             raise CheckoutError("quote is not accepted")
+        # Quote expiry bounds when a new checkout may be started. Once the
+        # checkout owns this accepted price snapshot, its independent checkout
+        # TTL governs validation and authorization.
+        if utc_now() >= quote.expires_at:
+            raise CheckoutError("accepted quote has expired; restart negotiation")
         return [
             CheckoutLine(
                 sku=line.sku,

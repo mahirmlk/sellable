@@ -43,6 +43,12 @@ the long-lived catalog service refreshes from the database truth. Config
 rows store mapping only — secret headers are stripped on write; bearer
 material lives in env/secret manager.
 
+Exchange replacement stock follows the same durable inventory ledger as
+orders: merchant approval reserves the replacement SKU, fulfillment commits
+the offset, and the owner must sync the source system before acknowledging
+`POST /console/exchanges/{id}/inventory/acknowledge`. Rejected approved
+exchanges release their reservation.
+
 ## Shopify / WooCommerce / ERP (mapping configs)
 
 These providers are mapping presets over the same REST surface, not
