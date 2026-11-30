@@ -110,6 +110,7 @@ The committed CI tests and evals use fake providers and in-memory databases; the
 - [ ] Cloudflare staging Worker deployed and healthy.
 - [ ] Vercel staging console points only to staging API and Supabase.
 - [ ] Test merchant onboarded and catalog published.
+- [ ] Merchant owner configured the tax origin; checkout used buyer destination state/pincode and backend-calculated tax and shipping.
 - [ ] External agent discovery, negotiation, consent, and payment completed.
 - [ ] Signed Razorpay test webhook verified; receipt checked.
 - [ ] Test refund processed by signed refund webhook; identical request retry and webhook replay did not duplicate it.
