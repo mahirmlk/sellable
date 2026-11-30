@@ -2152,6 +2152,78 @@ def commerce_exchange_create(
     return exchange.model_dump(mode="json")
 
 
+@app.post("/console/exchanges/{exchange_id}/decision", tags=["console"])
+@limiter.limit("30/minute")
+def console_exchange_decide(
+    request: Request,
+    exchange_id: str,
+    body: dict,
+    session: MerchantSession = Depends(get_merchant_session),
+    x_trace_id: str | None = Header(default=None),
+) -> dict:
+    """Owner approval durably reserves replacement inventory; rejection releases it."""
+    require_owner(session)
+    _require(body, "approve")
+    if type(body["approve"]) is not bool:
+        raise HTTPException(status_code=422, detail="approve must be a boolean")
+    core = merchant_core(session)
+    try:
+        exchange = core.decide_exchange(
+            exchange_id,
+            approve=body["approve"],
+            trace_id=resolve_trace_id(x_trace_id),
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return exchange.model_dump(mode="json")
+
+
+@app.post("/console/exchanges/{exchange_id}/fulfill", tags=["console"])
+@limiter.limit("30/minute")
+def console_exchange_fulfill(
+    request: Request,
+    exchange_id: str,
+    session: MerchantSession = Depends(get_merchant_session),
+    x_trace_id: str | None = Header(default=None),
+) -> dict:
+    """Record shipment only after its approved stock hold has been committed."""
+    require_owner(session)
+    core = merchant_core(session)
+    try:
+        exchange = core.fulfill_exchange(
+            exchange_id, trace_id=resolve_trace_id(x_trace_id)
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return exchange.model_dump(mode="json")
+
+
+@app.post("/console/exchanges/{exchange_id}/inventory/acknowledge", tags=["console"])
+@limiter.limit("30/minute")
+def console_acknowledge_exchange_inventory_source(
+    request: Request,
+    exchange_id: str,
+    session: MerchantSession = Depends(get_merchant_session),
+    x_trace_id: str | None = Header(default=None),
+) -> dict[str, object]:
+    """Clear committed replacement stock after the owner confirms source sync."""
+    require_owner(session)
+    core = merchant_core(session)
+    try:
+        skus = core.acknowledge_inventory_source_exchange(
+            exchange_id,
+            acknowledged_by=session.auth_user_id or "demo-owner",
+            trace_id=resolve_trace_id(x_trace_id),
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {
+        "status": "acknowledged" if skus else "already_acknowledged",
+        "exchange_id": exchange_id,
+        "skus": skus,
+    }
+
+
 @app.get("/refunds/{refund_id}", tags=["protocol-commerce"])
 @limiter.limit("60/minute")
 def commerce_refund_get(

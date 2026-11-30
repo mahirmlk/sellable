@@ -25,6 +25,7 @@ from sellable.contracts import (
     CheckoutStatus,
     Consent,
     ConsentStatus,
+    ExchangeStatus,
     EscalationPayload,
     FulfillmentStatus,
     IntentMandate,
@@ -220,7 +221,11 @@ class CommerceCore:
             self.fulfillment_repo
         )
         self.return_service = return_service or ReturnService(
-            catalog, self.return_repo, self.order_repo, self.fulfillment_repo
+            catalog,
+            self.return_repo,
+            self.order_repo,
+            self.fulfillment_repo,
+            self.inventory_repo,
         )
         self.agent_repo = agent_repo or AgentIdentityRepository(engine=engine)
         self.merchant_repo = merchant_repo or MerchantRepository(engine=engine)
@@ -1452,11 +1457,15 @@ class CommerceCore:
     def decide_exchange(
         self, exchange_id: str, *, approve: bool, trace_id: str
     ) -> object:
-        exchange = (
-            self.return_service.approve_exchange(exchange_id, self.merchant_scope)
-            if approve
-            else self.return_service.reject_exchange(exchange_id, self.merchant_scope)
-        )
+        existing = self.return_service.get_exchange(exchange_id, self.merchant_scope)
+        try:
+            exchange = (
+                self.return_service.approve_exchange(exchange_id, self.merchant_scope)
+                if approve
+                else self.return_service.reject_exchange(exchange_id, self.merchant_scope)
+            )
+        finally:
+            self._refresh_inventory_stock([existing.replacement_sku])
         self._record(
             trace_id=trace_id,
             actor=LedgerActor.HUMAN,
@@ -1469,7 +1478,13 @@ class CommerceCore:
         return exchange
 
     def fulfill_exchange(self, exchange_id: str, *, trace_id: str) -> object:
-        exchange = self.return_service.fulfill_exchange(exchange_id, self.merchant_scope)
+        existing = self.return_service.get_exchange(exchange_id, self.merchant_scope)
+        try:
+            exchange = self.return_service.fulfill_exchange(
+                exchange_id, self.merchant_scope
+            )
+        finally:
+            self._refresh_inventory_stock([existing.replacement_sku])
         self._record(
             trace_id=trace_id,
             actor=LedgerActor.COMMERCE_CORE,
@@ -1480,6 +1495,43 @@ class CommerceCore:
             outcome_effect={"exchange_state": exchange.status.value},
         )
         return exchange
+
+    def acknowledge_inventory_source_exchange(
+        self, exchange_id: str, *, acknowledged_by: str, trace_id: str
+    ) -> list[str]:
+        """Clear committed replacement stock after an owner confirms source sync."""
+        with self._order_lock:
+            exchange = self.return_service.get_exchange(
+                exchange_id, self.merchant_scope
+            )
+            if exchange.status is not ExchangeStatus.FULFILLED:
+                raise ValueError(
+                    "inventory source acknowledgement requires a fulfilled exchange"
+                )
+            try:
+                acknowledged_skus = self.inventory_repo.acknowledge_source_order(
+                    self.merchant_scope, exchange.exchange_id
+                )
+            except InventoryReservationConflict as error:
+                raise ValueError(str(error)) from error
+            if not acknowledged_skus:
+                return []
+            self._refresh_inventory_stock(acknowledged_skus)
+            self._record(
+                trace_id=trace_id,
+                actor=LedgerActor.HUMAN,
+                action="inventory.exchange_source_acknowledged",
+                inputs={
+                    "exchange_id": exchange.exchange_id,
+                    "acknowledged_by": acknowledged_by,
+                },
+                output={"skus": acknowledged_skus},
+                reasoning_summary=(
+                    "Merchant owner confirmed the replacement shipment was applied "
+                    "to the external inventory source."
+                ),
+            )
+            return acknowledged_skus
 
     def request_refund(
         self, order_id: str, amount_paise: int, reason: str, *, trace_id: str, return_id: str | None = None

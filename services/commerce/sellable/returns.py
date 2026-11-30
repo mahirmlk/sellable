@@ -9,6 +9,8 @@ asks that authorize (but do not themselves execute) provider refunds.
 
 from __future__ import annotations
 
+import threading
+
 from sellable.catalog import CatalogService
 from sellable.contracts import (
     CartLine,
@@ -42,11 +44,14 @@ class ReturnService:
         return_repo: object,
         order_repo: object,
         fulfillment_repo: object | None = None,
+        inventory_repo: object | None = None,
     ) -> None:
         self._catalog = catalog
         self._cases = return_repo
         self._orders = order_repo
         self._fulfillments = fulfillment_repo
+        self._inventory = inventory_repo
+        self._exchange_lock = threading.RLock()
 
     # ------------------------------------------------------------------
     # Returns
@@ -122,6 +127,8 @@ class ReturnService:
         replacement_sku: str,
         replacement_quantity: int,
     ) -> ExchangeRequest:
+        if type(replacement_quantity) is not int or not 1 <= replacement_quantity <= 100:
+            raise ReturnError("replacement quantity must be an integer from 1 to 100")
         case = self._require_status(return_id, merchant_id, {ReturnStatus.APPROVED})
         product = self._catalog.get(replacement_sku)
         if replacement_quantity > product.stock:
@@ -136,22 +143,74 @@ class ReturnService:
         return exchange
 
     def approve_exchange(self, exchange_id: str, merchant_id: str) -> ExchangeRequest:
-        exchange = self._get_exchange(exchange_id, merchant_id)
-        if exchange.status is not ExchangeStatus.REQUESTED:
-            raise ReturnError(f"exchange is {exchange.status.value}")
-        return self._update_exchange(exchange, ExchangeStatus.APPROVED)
+        with self._exchange_lock:
+            exchange = self._get_exchange(exchange_id, merchant_id)
+            if exchange.status not in {
+                ExchangeStatus.REQUESTED,
+                ExchangeStatus.APPROVED,
+            }:
+                raise ReturnError(f"exchange is {exchange.status.value}")
+            inventory = self._require_exchange_inventory()
+            statuses = inventory.status_for_order(merchant_id, exchange.exchange_id)
+            if not statuses:
+                try:
+                    inventory.reserve_for_order(
+                        merchant_id,
+                        exchange.exchange_id,
+                        [(exchange.replacement_sku, exchange.replacement_quantity)],
+                    )
+                except ValueError as error:
+                    raise ReturnError(str(error)) from error
+            elif statuses != {exchange.replacement_sku: "RESERVED"}:
+                raise ReturnError("exchange inventory reservation is not active")
+
+            # Keep the durable hold if persisting APPROVED fails. A retry can
+            # reuse the stable exchange ID, while an owner can still reject
+            # the pending request to release that hold.
+            return self._update_exchange(exchange, ExchangeStatus.APPROVED)
 
     def reject_exchange(self, exchange_id: str, merchant_id: str) -> ExchangeRequest:
-        exchange = self._get_exchange(exchange_id, merchant_id)
-        if exchange.status is not ExchangeStatus.REQUESTED:
-            raise ReturnError(f"exchange is {exchange.status.value}")
-        return self._update_exchange(exchange, ExchangeStatus.REJECTED)
+        with self._exchange_lock:
+            exchange = self._get_exchange(exchange_id, merchant_id)
+            if exchange.status not in {
+                ExchangeStatus.REQUESTED,
+                ExchangeStatus.APPROVED,
+            }:
+                raise ReturnError(f"exchange is {exchange.status.value}")
+            inventory = self._require_exchange_inventory()
+            statuses = inventory.status_for_order(merchant_id, exchange.exchange_id)
+            if "COMMITTED" in statuses.values():
+                raise ReturnError(
+                    "exchange stock is already committed; finish fulfillment before rejecting"
+                )
+            if "RESERVED" in statuses.values():
+                inventory.release_order(merchant_id, exchange.exchange_id)
+            return self._update_exchange(exchange, ExchangeStatus.REJECTED)
 
     def fulfill_exchange(self, exchange_id: str, merchant_id: str) -> ExchangeRequest:
-        exchange = self._get_exchange(exchange_id, merchant_id)
-        if exchange.status is not ExchangeStatus.APPROVED:
-            raise ReturnError(f"exchange is {exchange.status.value}")
-        return self._update_exchange(exchange, ExchangeStatus.FULFILLED)
+        with self._exchange_lock:
+            exchange = self._get_exchange(exchange_id, merchant_id)
+            if exchange.status is not ExchangeStatus.APPROVED:
+                raise ReturnError(f"exchange is {exchange.status.value}")
+            inventory = self._require_exchange_inventory()
+            statuses = inventory.status_for_order(merchant_id, exchange.exchange_id)
+            expected = {exchange.replacement_sku}
+            if set(statuses) != expected or set(statuses.values()) not in (
+                {"RESERVED"},
+                {"COMMITTED"},
+            ):
+                raise ReturnError("approved exchange has no valid stock reservation")
+            if statuses[exchange.replacement_sku] == "RESERVED":
+                inventory.commit_order(merchant_id, exchange.exchange_id)
+            return self._update_exchange(exchange, ExchangeStatus.FULFILLED)
+
+    def get_exchange(self, exchange_id: str, merchant_id: str) -> ExchangeRequest:
+        return self._get_exchange(exchange_id, merchant_id)
+
+    def _require_exchange_inventory(self):
+        if self._inventory is None:
+            raise ReturnError("exchange inventory reservations are not configured")
+        return self._inventory
 
     # ------------------------------------------------------------------
     # Refund asks (gate provider execution; Phase 4 executes)
