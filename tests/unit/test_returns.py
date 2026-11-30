@@ -162,14 +162,89 @@ def test_exchange_flow(commerce_core: CommerceCore) -> None:
         order.order_id, _return_items(), "wrong size", trace_id=trace_id
     )
     commerce_core.decide_return(case.return_id, approve=True, trace_id=trace_id)
+    stock_before = commerce_core.inventory_repo.available_stock(
+        commerce_core.merchant_scope, "GIFT-BOX-01"
+    )
     exchange = commerce_core.request_exchange(
         case.return_id, "GIFT-BOX-01", 1, trace_id=trace_id
     )
     assert exchange.status == ExchangeStatus.REQUESTED
     decided = commerce_core.decide_exchange(exchange.exchange_id, approve=True, trace_id=trace_id)
     assert decided.status == ExchangeStatus.APPROVED
+    assert commerce_core.inventory_repo.available_stock(
+        commerce_core.merchant_scope, "GIFT-BOX-01"
+    ) == stock_before - 1
     fulfilled = commerce_core.fulfill_exchange(exchange.exchange_id, trace_id=trace_id)
     assert fulfilled.status == ExchangeStatus.FULFILLED
+    assert commerce_core.inventory_repo.status_for_order(
+        commerce_core.merchant_scope, exchange.exchange_id
+    ) == {"GIFT-BOX-01": "COMMITTED"}
+    assert commerce_core.acknowledge_inventory_source_exchange(
+        exchange.exchange_id, acknowledged_by="owner", trace_id=trace_id
+    ) == ["GIFT-BOX-01"]
+    assert commerce_core.inventory_repo.available_stock(
+        commerce_core.merchant_scope, "GIFT-BOX-01"
+    ) == stock_before
+    assert commerce_core.acknowledge_inventory_source_exchange(
+        exchange.exchange_id, acknowledged_by="owner", trace_id=trace_id
+    ) == []
+
+
+def test_exchange_approval_reserves_stock_atomically(commerce_core: CommerceCore) -> None:
+    trace_id = _trace()
+    order = _paid_order(commerce_core)
+    case = commerce_core.request_return(
+        order.order_id, _return_items(), "wrong size", trace_id=trace_id
+    )
+    commerce_core.decide_return(case.return_id, approve=True, trace_id=trace_id)
+    sku = "GIFT-BOX-01"
+    available = commerce_core.inventory_repo.available_stock(
+        commerce_core.merchant_scope, sku
+    )
+    assert available is not None and available > 1
+    commerce_core.inventory_repo.reserve_for_order(
+        commerce_core.merchant_scope, "test-existing-hold", [(sku, available - 1)]
+    )
+    commerce_core._refresh_inventory_stock([sku])
+
+    first = commerce_core.request_exchange(case.return_id, sku, 1, trace_id=trace_id)
+    second = commerce_core.request_exchange(case.return_id, sku, 1, trace_id=trace_id)
+    commerce_core.decide_exchange(first.exchange_id, approve=True, trace_id=trace_id)
+
+    with pytest.raises(ReturnError, match="insufficient stock"):
+        commerce_core.decide_exchange(second.exchange_id, approve=True, trace_id=trace_id)
+
+    assert commerce_core.inventory_repo.available_stock(commerce_core.merchant_scope, sku) == 0
+    assert commerce_core.inventory_repo.status_for_order(
+        commerce_core.merchant_scope, second.exchange_id
+    ) == {}
+
+
+def test_rejecting_approved_exchange_releases_its_stock(commerce_core: CommerceCore) -> None:
+    trace_id = _trace()
+    order = _paid_order(commerce_core)
+    case = commerce_core.request_return(
+        order.order_id, _return_items(), "wrong size", trace_id=trace_id
+    )
+    commerce_core.decide_return(case.return_id, approve=True, trace_id=trace_id)
+    sku = "GIFT-BOX-01"
+    stock_before = commerce_core.inventory_repo.available_stock(
+        commerce_core.merchant_scope, sku
+    )
+    exchange = commerce_core.request_exchange(case.return_id, sku, 1, trace_id=trace_id)
+    commerce_core.decide_exchange(exchange.exchange_id, approve=True, trace_id=trace_id)
+
+    rejected = commerce_core.decide_exchange(
+        exchange.exchange_id, approve=False, trace_id=trace_id
+    )
+
+    assert rejected.status == ExchangeStatus.REJECTED
+    assert commerce_core.inventory_repo.available_stock(
+        commerce_core.merchant_scope, sku
+    ) == stock_before
+    assert commerce_core.inventory_repo.status_for_order(
+        commerce_core.merchant_scope, exchange.exchange_id
+    ) == {sku: "RELEASED"}
 
 
 def test_refund_ask_gate(commerce_core: CommerceCore) -> None:

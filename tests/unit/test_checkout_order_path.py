@@ -392,6 +392,69 @@ def test_inventory_source_acknowledgement_is_owner_only_and_idempotent(
         app.dependency_overrides.clear()
 
 
+def test_exchange_inventory_controls_are_owner_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sellable import main as main_module
+    from sellable.main import app, get_merchant_session
+    from sellable.merchant_auth import MerchantSession
+
+    class FakeExchange:
+        def model_dump(self, *, mode: str) -> dict[str, str]:
+            assert mode == "json"
+            return {"exchange_id": "exc_test_01", "status": "APPROVED"}
+
+    class FakeCore:
+        def decide_exchange(self, exchange_id: str, *, approve: bool, trace_id: str):
+            assert exchange_id == "exc_test_01" and approve is True
+            return FakeExchange()
+
+        def fulfill_exchange(self, exchange_id: str, *, trace_id: str):
+            assert exchange_id == "exc_test_01"
+            return FakeExchange()
+
+        def acknowledge_inventory_source_exchange(
+            self, exchange_id: str, *, acknowledged_by: str, trace_id: str
+        ) -> list[str]:
+            assert exchange_id == "exc_test_01"
+            assert acknowledged_by == "usr_exchange_owner"
+            return ["GIFT-BOX-01"]
+
+    core = FakeCore()
+    monkeypatch.setattr(main_module, "merchant_core", lambda _session: core)
+    app.dependency_overrides[get_merchant_session] = lambda: MerchantSession(
+        merchant_id="mrc_exchange_test",
+        auth_user_id="usr_exchange_owner",
+        role="owner",
+    )
+    try:
+        with TestClient(app) as client:
+            decision = client.post(
+                "/console/exchanges/exc_test_01/decision", json={"approve": True}
+            )
+            assert decision.status_code == 200, decision.text
+            assert decision.json()["status"] == "APPROVED"
+
+            fulfilled = client.post("/console/exchanges/exc_test_01/fulfill")
+            assert fulfilled.status_code == 200, fulfilled.text
+
+            acknowledged = client.post(
+                "/console/exchanges/exc_test_01/inventory/acknowledge"
+            )
+            assert acknowledged.status_code == 200, acknowledged.text
+            assert acknowledged.json()["skus"] == ["GIFT-BOX-01"]
+
+            app.dependency_overrides[get_merchant_session] = lambda: MerchantSession(
+                merchant_id="mrc_exchange_test",
+                auth_user_id="usr_exchange_member",
+                role="member",
+            )
+            denied = client.post(
+                "/console/exchanges/exc_test_01/decision", json={"approve": True}
+            )
+            assert denied.status_code == 403, denied.text
+    finally:
+        app.dependency_overrides.clear()
+
+
 def test_external_stock_decrease_does_not_acknowledge_local_sale(
     commerce_core: CommerceCore,
 ) -> None:
