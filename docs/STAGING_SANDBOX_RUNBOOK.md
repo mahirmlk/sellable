@@ -11,7 +11,7 @@ The staging config is `wrangler.staging.jsonc`; its worker name and Durable Obje
 - A disposable Supabase staging project with Auth enabled, separate merchant-operator and buyer test users, and a PostgreSQL pooler URL that uses TLS. Format `DATABASE_URL` for this service as `postgresql+psycopg://...` and include `sslmode=require` (or `verify-ca`/`verify-full`); plain `postgresql://` URLs fail the production startup check. The buyer user must be able to sign in and obtain a staging Supabase access token.
 - A Razorpay account with **Test Mode** enabled and a webhook endpoint reachable from Razorpay.
 - A Vercel preview or staging deployment configured against the staging API and staging Supabase project.
-- Node.js, npm, Docker, and Wrangler access from the deployer environment.
+- A clean checkout of this repository; Git, Python 3.11+ and pip (for the credential-generation snippet), Node.js 24 and npm, Docker, and authorized Cloudflare Wrangler account access.
 
 The API needs the exact HTTPS origin for the staging console. Replace `https://staging.sellable.shop` in the staging config if the Vercel staging origin differs. Never add a wildcard or production origin to a staging allowlist.
 
