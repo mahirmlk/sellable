@@ -1,7 +1,7 @@
 """Reference Buyer Agent proving the agent-to-agent discovery and quote loop.
 
 .. deprecated::
-    Target architecture (``SELLABLE_ARCHITECTURE.md`` §7, §55) runs **no
+    Target architecture (``architecture.md`` §7, §55) runs **no
     Buyer Agent as a core platform component** — external customer-side
     agents are clients of the Protocol Gateway, not in-process runtimes.
     This module is retained as a reference/external test client for evals

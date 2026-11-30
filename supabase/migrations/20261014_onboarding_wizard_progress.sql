@@ -1,4 +1,4 @@
--- Phase 2 wizard-progress table (UPDATE.md §5, SELLABLE_ARCHITECTURE.md §10).
+-- Phase 2 wizard-progress table (UPDATE.md §5, architecture.md §10).
 --
 -- New table (created by SQLAlchemy Base.metadata.create_all; this file sets
 -- the Supabase posture to match all earlier migrations):

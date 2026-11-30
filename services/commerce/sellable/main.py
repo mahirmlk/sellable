@@ -4913,7 +4913,7 @@ def console_buyer_run(
     """Run the reference AI buyer against the authenticated merchant's own store.
 
     .. deprecated::
-        Target architecture (``SELLABLE_ARCHITECTURE.md`` §7, §55) runs no
+        Target architecture (``architecture.md`` §7, §55) runs no
         Buyer Agent as a core component. Retained for demo/eval continuity
         during the revamp; frozen, no new features.
 

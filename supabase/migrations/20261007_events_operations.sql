@@ -1,4 +1,4 @@
--- Phase 6 events + operations (SELLABLE_ARCHITECTURE.md §27, §34-§36).
+-- Phase 6 events + operations (architecture.md §27, §34-§36).
 --
 -- New tables (created by SQLAlchemy Base.metadata.create_all; this file
 -- sets the Supabase posture to match all earlier migrations):

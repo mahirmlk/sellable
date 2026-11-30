@@ -142,7 +142,7 @@ expiry, approval mode). Send it as `X-Delegation-Id`:
 
 High-risk scopes (`payment:authorize`, `refund:request`) always need
 transaction-bound authorization — a standing delegation alone never
-suffices. See `SELLABLE_ARCHITECTURE.md` §14.
+suffices. See `architecture.md` §14.
 
 ## 6. Transact (canonical flow)
 

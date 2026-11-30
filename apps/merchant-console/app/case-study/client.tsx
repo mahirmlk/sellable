@@ -734,13 +734,13 @@ export default function CaseStudyClient() {
             Agents are orchestration and language surfaces; the Commerce Core owns authoritative business state and money invariants. The Trust Layer makes every decision replayable.
           </p>
           <PlainWords>
-            Picture your shop with a new front door built for robots. Two AI workers (one buys, one sells) talk to each other; a strict rulebook and a cashier&apos;s desk (the Commerce Core) actually hold the till; and a security camera with a transcript (the Trust Layer) records every exchange.
+            Picture your shop with a new front door for customer agents. An external buyer agent negotiates with your Seller Agent; deterministic commerce services, merchant policy, and buyer consent control checkout and payment; and the Trust Layer records each consequential step.
           </PlainWords>
 
           {/* Hand-drawn (Excalidraw-style) diagrams — same style as
-              ARCHITECTURE.md; fixed viewBoxes scale cleanly everywhere. */}
+              architecture.md; fixed viewBoxes scale cleanly everywhere. */}
           <div className="mt-7 border border-black/10 bg-white overflow-hidden p-6">
-            <div className="font-mono text-[0.62rem] tracking-[0.12em] uppercase text-neutral-400 mb-4">Architecture flow — how an AI buyer buys, start to PAID</div>
+            <div className="font-mono text-[0.62rem] tracking-[0.12em] uppercase text-neutral-400 mb-4">Architecture flow — an external buyer agent checks out, start to PAID</div>
             <SketchArchitectureDiagram />
             <div className="mt-3 font-mono text-[0.6rem] leading-[1.5] text-neutral-400">Every arrow is one ledger event. Dashed = a gate that can say no. The LLM never touches payment directly.</div>
           </div>
