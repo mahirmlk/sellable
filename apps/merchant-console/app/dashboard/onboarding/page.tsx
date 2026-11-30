@@ -44,8 +44,8 @@ const SECONDARY =
 const LABEL = "text-[13px] text-neutral-500";
 const CARD = "rounded-3xl bg-white border border-black/[0.06] shadow-card overflow-hidden";
 
-// Checks that must pass before the store can take live orders. Everything
-// else is optional setup — finishing the wizard never implies readiness.
+// Checks that must pass before the store is ready for sandbox checkout.
+// Finishing the wizard never implies that a live payment provider is enabled.
 const REQUIRED_CHECKS = new Set([
   "catalog_completeness",
   "policy_consistency",
@@ -57,8 +57,8 @@ const CHECK_LABELS: Record<string, string> = {
   catalog_completeness: "Catalog has products",
   policy_consistency: "Selling rules consistent",
   promotion_consistency: "Promotions consistent",
-  payment_health: "Payment provider connected",
-  webhook_health: "Payment webhooks verified",
+  payment_health: "Sandbox payment provider connected",
+  webhook_health: "Sandbox webhooks verified",
   shipping_availability: "Shipping methods available",
   return_refund_policy_completeness: "Returns + refunds covered",
   agent_capability_profile_validity: "Agent capability profile valid",
@@ -231,7 +231,7 @@ export default function OnboardingPage() {
           <p className="text-[14px] leading-relaxed text-neutral-500">
             {mode === "demo"
               ? "Demo setup finished — explore the sample store console."
-              : "Your store setup is saved. Live transactions unlock as each readiness check below passes — not before."}
+              : "Your store setup is saved. Readiness checks show whether sandbox checkout is configured. This release supports test transactions only."}
           </p>
           <button onClick={() => router.push("/dashboard")} className={PRIMARY}>
             Open dashboard <ArrowRight size={15} />
@@ -447,7 +447,7 @@ function WelcomeStep({ state, saving, onContinue, onBack, storeName, mode }: Ste
         body={
           <>
             {storeName
-              ? <>Continuing setup for <span className="font-medium text-neutral-800">{storeName}</span>. Three things happen next: your catalog, your selling rules, and your live-sale readiness.</>
+              ? <>Continuing setup for <span className="font-medium text-neutral-800">{storeName}</span>. Three things happen next: your catalog, your selling rules, and your sandbox checkout readiness.</>
               : <>Three things happen next: your store profile, your catalog and selling rules, then a readiness review. Progress saves after every step — leave and resume anytime.</>}
             {mode === "demo" && <> You are exploring with a sample store.</>}
           </>
@@ -459,7 +459,7 @@ function WelcomeStep({ state, saving, onContinue, onBack, storeName, mode }: Ste
           ["Catalog", "Add products now, connect a source, or finish later."],
           ["Selling rules", "Order limits, discounts, negotiation bounds, approvals."],
           ["Agents", "Your Seller Agent and Customer Service Agent — no buyer agent to configure."],
-          ["Payments", "What must be true before live money moves."],
+          ["Sandbox checkout", "Razorpay test mode only; no live transactions."],
         ].map(([t, d]) => (
           <li key={t} className="flex gap-3 rounded-2xl border border-black/[0.06] px-4 py-3">
             <Check size={15} className="mt-0.5 text-green-700 shrink-0" aria-hidden />
@@ -696,7 +696,7 @@ function PaymentsStep({ mode, saving, onContinue, onBack, readiness }: StepProps
         title="Payments and fulfillment"
         body={mode === "demo"
           ? "Demo uses non-live examples and sandbox-only behavior. No real provider is connected and no money can move."
-          : "Live sales need a connected provider plus verified webhooks. Save progress now and connect later — unfinished checks only block live transactions, never setup."}
+          : "Sandbox checkout requires validated Razorpay Test Mode credentials and verified webhooks. This release does not support live transactions. You can save setup progress and finish checks later."}
       />
       {mode === "production" ? (
         <dl className="rounded-2xl border border-black/[0.06] divide-y divide-black/[0.06]">
@@ -736,7 +736,7 @@ function StatusRow({ label, ok, hint }: { label: string; ok: boolean | null; hin
 function ReviewStep({ mode, saving, onContinue, onBack, readiness, storeName, state }: StepProps) {
   const checks = readiness?.checks ?? {};
   const entries = Object.entries(CHECK_LABELS);
-  const blockers = readiness?.live_blockers ?? [...REQUIRED_CHECKS].filter((c) => !checks[c]);
+  const blockers = readiness?.sandbox_blockers ?? readiness?.live_blockers ?? [...REQUIRED_CHECKS].filter((c) => !checks[c]);
   const passedRequired = REQUIRED_CHECKS.size - blockers.length;
 
   return (
@@ -744,8 +744,8 @@ function ReviewStep({ mode, saving, onContinue, onBack, readiness, storeName, st
       <StepHeading
         title="Review and finish"
         body={mode === "demo"
-          ? "Demo integrations below are illustrative — the demo finishes regardless, and nothing here enables live orders."
-          : <>Finishing setup does not make the store production-ready. Live orders unlock when the required checks pass{storeName ? <> for <span className="font-medium text-neutral-800">{storeName}</span></> : null} — currently {passedRequired} of {REQUIRED_CHECKS.size}.</>}
+          ? "Demo integrations below are illustrative — the demo finishes regardless, and nothing here enables payments."
+          : <>Finishing setup does not enable live payments. Sandbox checkout readiness requires the checks below{storeName ? <> for <span className="font-medium text-neutral-800">{storeName}</span> — </> : " — "}currently {passedRequired} of {REQUIRED_CHECKS.size} pass. This release supports test transactions only.</>}
       />
       {mode === "production" && readiness === null && (
         <div className="mb-4"><ErrorBanner message="Readiness checks could not load. You can still finish setup — checks re-run on the dashboard." /></div>

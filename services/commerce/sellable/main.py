@@ -2489,8 +2489,9 @@ def console_onboarding_readiness(
     recorded on the onboarding row. ``payment_health`` reflects validated
     provider credentials (shape/mode checked locally, no network), not
     merely present strings; ``evidence`` carries observed state
-    (last verified webhook) and ``live_blockers`` names the failing
-    required checks that gate live transactions."""
+    (last verified webhook) and ``sandbox_blockers`` names the failing
+    required checks for sandbox checkout. Live transactions are disabled.
+    ``live_blockers`` remains as a deprecated compatibility alias."""
     from sellable.payments import provider_is_valid
     from sellable.repositories import SandboxRepository
 
@@ -2512,7 +2513,7 @@ def console_onboarding_readiness(
         )
     except Exception:  # noqa: BLE001 — evidence is informational, never fatal
         webhook_last_verified_at = None
-    live_blockers = sorted(
+    sandbox_blockers = sorted(
         check
         for check in (
             "catalog_completeness",
@@ -2532,7 +2533,8 @@ def console_onboarding_readiness(
             "payment_credentials_valid": payment_ok,
             "webhook_last_verified_at": webhook_last_verified_at,
         },
-        "live_blockers": live_blockers,
+        "sandbox_blockers": sandbox_blockers,
+        "live_blockers": sandbox_blockers,
     }
 
 
