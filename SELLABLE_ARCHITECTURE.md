@@ -1443,6 +1443,11 @@ POST /commerce/support/cases
 
 Adapters can expose protocol-specific paths without changing these canonical operations.
 
+Checkout authorization requires the buyer's two-letter destination state and
+six-digit pincode. Tax and shipping totals are calculated by the backend using
+the merchant's owner-configured tax origin (`PUT /console/store/tax-origin`);
+agent-supplied totals and merchant-origin values are rejected.
+
 ---
 
 # 18. Canonical Commerce Model

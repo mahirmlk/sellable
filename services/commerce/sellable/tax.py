@@ -23,6 +23,22 @@ DEFAULT_CGST_BPS = 900
 DEFAULT_SGST_BPS = 900
 DEFAULT_IGST_BPS = 1_800
 
+INDIAN_STATE_CODES = frozenset(
+    {
+        "AN", "AP", "AR", "AS", "BR", "CH", "CT", "DN", "DD", "DL",
+        "GA", "GJ", "HR", "HP", "JK", "JH", "KA", "KL", "LA", "LD",
+        "MP", "MH", "MN", "ML", "MZ", "NL", "OD", "PB", "PY", "RJ",
+        "SK", "TN", "TG", "TR", "UP", "UT", "WB",
+    }
+)
+
+
+def normalize_indian_state_code(value: str, *, label: str = "state") -> str:
+    normalized = value.strip().upper()
+    if normalized not in INDIAN_STATE_CODES:
+        raise ValueError(f"{label} must be a recognized two-letter Indian state code")
+    return normalized
+
 
 class TaxService:
     def __init__(self, catalog: CatalogService, tax_repo: object | None = None) -> None:

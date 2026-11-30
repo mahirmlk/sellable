@@ -1075,11 +1075,22 @@ export interface StoreInfo {
   name: string;
   role: string;
   created_at: string;
+  tax_origin_state?: string | null;
 }
 
 export async function getStore(): Promise<StoreInfo> {
   if (isDemoMode()) return demoAdapter.getStore();
   return apiFetch<StoreInfo>("/console/store");
+}
+
+export async function updateMerchantTaxOrigin(state: string): Promise<Pick<StoreInfo, "merchant_id" | "tax_origin_state">> {
+  if (isDemoMode()) {
+    return { merchant_id: "mrc_demo_store", tax_origin_state: state.toUpperCase() };
+  }
+  return apiFetch<Pick<StoreInfo, "merchant_id" | "tax_origin_state">>(
+    "/console/store/tax-origin",
+    { method: "PUT", body: JSON.stringify({ state }) },
+  );
 }
 
 export async function onboardMerchant(storeName: string): Promise<StoreInfo> {

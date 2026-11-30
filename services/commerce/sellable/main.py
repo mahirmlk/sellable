@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy.engine import make_url
 from slowapi import Limiter
 from slowapi.util import get_remote_address
@@ -69,6 +69,7 @@ from sellable.contracts import (
     PolicyVerdict,
     Product,
     RefundCreateRequest,
+    StrictModel,
 )
 from sellable.checkout import CheckoutHoldError
 from sellable.core import CommerceCore, IdempotencyReuseError
@@ -124,6 +125,7 @@ from sellable.repositories import (
     ProtocolSessionRepository,
 )
 from sellable.status import build_status
+from sellable.tax import normalize_indian_state_code
 
 logging.basicConfig(
     level=logging.INFO,
@@ -154,6 +156,29 @@ class TypedLimiter(Limiter):
             return wrapped
 
         return decorate
+
+
+class CheckoutAuthorizeRequest(StrictModel):
+    checkout_id: str = Field(min_length=1, max_length=128)
+    customer_state: str = Field(pattern=r"^[A-Za-z]{2}$")
+    pincode: str = Field(pattern=r"^[0-9]{6}$")
+    shipping_method: str = Field(default="standard", min_length=1, max_length=16)
+    coupon_code: str | None = Field(default=None, max_length=64)
+    channel: str = Field(default="agent", min_length=1, max_length=32)
+
+    @field_validator("customer_state")
+    @classmethod
+    def recognized_customer_state(cls, value: str) -> str:
+        return normalize_indian_state_code(value, label="destination state")
+
+
+class MerchantTaxOriginRequest(StrictModel):
+    state: str = Field(pattern=r"^[A-Za-z]{2}$")
+
+    @field_validator("state")
+    @classmethod
+    def recognized_origin_state(cls, value: str) -> str:
+        return normalize_indian_state_code(value, label="tax origin state")
 
 
 limiter = TypedLimiter(key_func=get_remote_address)
@@ -1382,7 +1407,7 @@ def commerce_checkout_create(
 @limiter.limit("30/minute")
 def commerce_checkout_authorize(
     request: Request,
-    body: dict,
+    body: CheckoutAuthorizeRequest,
     commerce: CommerceCore = Depends(get_scoped_commerce_signed),
     _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
     x_trace_id: str | None = Header(default=None),
@@ -1390,7 +1415,6 @@ def commerce_checkout_authorize(
     x_session_id: str | None = Header(default=None),
     x_delegation_id: str | None = Header(default=None),
 ) -> dict:
-    _require(body, "checkout_id")
     ctx = _commerce_ctx(
         api_key=_api_key, trace_id=resolve_trace_id(x_trace_id),
         protocol=x_protocol, session_id=x_session_id,
@@ -1398,14 +1422,12 @@ def commerce_checkout_authorize(
     )
     return _protocol_call(
         dispatch.authorize_checkout_pipeline, commerce, session_service, ctx,
-        checkout_id=str(body["checkout_id"]),
-        coupon_code=body.get("coupon_code"), channel=str(body.get("channel") or "agent"),
-        tax_total_paise=int(body.get("tax_total_paise") or 0),
-        shipping_total_paise=int(body.get("shipping_total_paise") or 0),
-        merchant_state=body.get("merchant_state"),
-        customer_state=body.get("customer_state"),
-        shipping_method=body.get("shipping_method"),
-        pincode=str(body.get("pincode") or ""),
+        checkout_id=body.checkout_id,
+        coupon_code=body.coupon_code,
+        channel=body.channel,
+        customer_state=body.customer_state,
+        shipping_method=body.shipping_method,
+        pincode=body.pincode,
     )
 
 
@@ -4832,8 +4854,46 @@ def console_store(
     return {
         "merchant_id": record.merchant_id,
         "name": record.name,
+        "tax_origin_state": record.tax_origin_state,
         "role": session.role,
         "created_at": record.created_at.isoformat(),
+    }
+
+
+@app.put("/console/store/tax-origin", tags=["console"])
+@limiter.limit("10/minute")
+def console_update_tax_origin(
+    request: Request,
+    body: MerchantTaxOriginRequest,
+    session: MerchantSession = Depends(get_merchant_session),
+    x_trace_id: str | None = Header(default=None),
+) -> dict[str, str]:
+    """Set the merchant's authoritative tax origin; buyer agents cannot set it."""
+    require_owner(session)
+    repository = MerchantRepository()
+    previous = repository.get(session.merchant_id)
+    if previous is None:
+        raise HTTPException(status_code=404, detail="Merchant record not found")
+    record = repository.set_tax_origin_state(
+        session.merchant_id, body.state
+    )
+    if record is None:
+        raise HTTPException(status_code=404, detail="Merchant record not found")
+    if previous.tax_origin_state != record.tax_origin_state:
+        merchant_core(session)._record(
+            trace_id=resolve_trace_id(x_trace_id),
+            actor=LedgerActor.HUMAN,
+            action="merchant.tax_origin_updated",
+            inputs={"previous_state": previous.tax_origin_state},
+            output={"tax_origin_state": record.tax_origin_state},
+            reasoning_summary=(
+                "Merchant owner updated the origin used for server-calculated GST."
+            ),
+        )
+    registry.invalidate(session.merchant_id)
+    return {
+        "merchant_id": record.merchant_id,
+        "tax_origin_state": record.tax_origin_state or "",
     }
 
 

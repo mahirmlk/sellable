@@ -26,6 +26,7 @@ from sellable.contracts import IntentMandate, utc_now
 from sellable.core import CommerceCore
 from sellable.ledger.database import Base
 from sellable.ledger.service import LedgerRepository
+from sellable.repositories import MerchantRepository
 from sellable.payments.service import PaymentService
 from sellable.refunds import RefundService
 from sellable.repositories import RefundRepository
@@ -71,7 +72,11 @@ def commerce_core() -> CommerceCore:
         poolclass=StaticPool,
     )
     Base.metadata.create_all(engine)
-    return CommerceCore.from_seed(LedgerRepository(engine), engine=engine)
+    core = CommerceCore.from_seed(LedgerRepository(engine), engine=engine)
+    merchants = MerchantRepository(engine=engine)
+    merchants.create(core.merchant_scope, "Test merchant")
+    merchants.set_tax_origin_state(core.merchant_scope, "KA")
+    return core
 
 
 def _client(
@@ -263,7 +268,6 @@ def _settle(client: TestClient, order_id: str, amount_paise: int) -> dict:
 def _authorize_body(checkout_id: str) -> dict:
     return {
         "checkout_id": checkout_id,
-        "merchant_state": "KA",
         "customer_state": "KA",
         "shipping_method": "standard",
         "pincode": "560001",
@@ -312,6 +316,33 @@ def test_rest_sandbox_purchase_end_to_end(
         checkout_id = client.post(
             "/commerce/checkout", json={"cart_id": cart_id}, headers=H
         ).json()["checkout_id"]
+        missing_destination = client.post(
+            "/commerce/checkout/authorize",
+            json={"checkout_id": checkout_id},
+            headers=H,
+        )
+        assert missing_destination.status_code == 422, missing_destination.text
+        invalid_destination = client.post(
+            "/commerce/checkout/authorize",
+            json={
+                "checkout_id": checkout_id,
+                "customer_state": "ZZ",
+                "pincode": "560001",
+            },
+            headers=H,
+        )
+        assert invalid_destination.status_code == 422, invalid_destination.text
+        forged_totals = client.post(
+            "/commerce/checkout/authorize",
+            json={
+                **_authorize_body(checkout_id),
+                "merchant_state": "DL",
+                "tax_total_paise": 0,
+                "shipping_total_paise": 0,
+            },
+            headers=H,
+        )
+        assert forged_totals.status_code == 422, forged_totals.text
         authorized = client.post(
             "/commerce/checkout/authorize", json=_authorize_body(checkout_id), headers=H
         )

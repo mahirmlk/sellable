@@ -4,9 +4,13 @@ import { useEffect, useState, useCallback } from "react";
 import Link from "next/link";
 import { Save, Check, ArrowRight } from "lucide-react";
 import {
+  getStore,
   getConsolePolicy,
+  isDemoMode,
+  updateMerchantTaxOrigin,
   updateConsolePolicy,
   type ConsolePolicySettings,
+  type StoreInfo,
 } from "@/lib/api";
 import { StatusIndicator } from "@/components/dashboard/status-indicator";
 import { useSystemStatus, classifyError, type StatusError } from "@/components/dashboard/use-system-status";
@@ -98,6 +102,11 @@ function DefaultPolicyBanner({ show }: { show: boolean }) {
 
 export default function SettingsPage() {
   const [policy, setPolicy] = useState<ConsolePolicySettings | null>(null);
+  const [store, setStore] = useState<StoreInfo | null>(null);
+  const [taxOrigin, setTaxOrigin] = useState("");
+  const [storeLoading, setStoreLoading] = useState(true);
+  const [taxOriginSaving, setTaxOriginSaving] = useState(false);
+  const [taxOriginMessage, setTaxOriginMessage] = useState<string | null>(null);
   const [editing, setEditing] = useState<Partial<ConsolePolicySettings>>({});
   const [loading, setLoading] = useState(true);
   const [policyError, setPolicyError] = useState<StatusError | null>(null);
@@ -105,6 +114,7 @@ export default function SettingsPage() {
   const [saveMsg, setSaveMsg] = useState<"success" | "error" | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
   const { data: status, loading: statusLoading, error: statusError, reload: reloadStatus } = useSystemStatus();
+  const demoMode = isDemoMode();
 
   const fetchPolicy = useCallback(async () => {
     setLoading(true);
@@ -126,9 +136,50 @@ export default function SettingsPage() {
     return () => window.clearTimeout(t);
   }, [fetchPolicy]);
 
+  const fetchStore = useCallback(async () => {
+    setStoreLoading(true);
+    try {
+      const loaded = await getStore();
+      setStore(loaded);
+      setTaxOrigin(loaded.tax_origin_state ?? "");
+    } catch {
+      setStore(null);
+    } finally {
+      setStoreLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => void fetchStore(), 0);
+    return () => window.clearTimeout(t);
+  }, [fetchStore]);
+
   const handleRefresh = () => {
     void fetchPolicy();
+    void fetchStore();
     reloadStatus();
+  };
+
+  const handleSaveTaxOrigin = async () => {
+    const state = taxOrigin.trim().toUpperCase();
+    if (!/^[A-Z]{2}$/.test(state)) {
+      setTaxOriginMessage("Enter a two-letter state code, such as KA.");
+      return;
+    }
+    setTaxOriginSaving(true);
+    setTaxOriginMessage(null);
+    try {
+      const updated = await updateMerchantTaxOrigin(state);
+      setTaxOrigin(updated.tax_origin_state ?? state);
+      setStore((currentStore) => currentStore
+        ? { ...currentStore, tax_origin_state: updated.tax_origin_state ?? state }
+        : currentStore);
+      setTaxOriginMessage("Tax origin saved. Checkout pricing now uses this merchant state.");
+    } catch {
+      setTaxOriginMessage("Could not save the tax origin. Check your owner access and try again.");
+    } finally {
+      setTaxOriginSaving(false);
+    }
   };
 
   const handleChange = (key: keyof ConsolePolicySettings, value: string) => {
@@ -290,6 +341,43 @@ export default function SettingsPage() {
               />
               <div className="text-[12px] text-neutral-400 mt-1.5">Comma-separated list of allowed product categories</div>
             </div>
+          </Section>
+
+          <Section
+            title="Tax and delivery"
+            hint={store?.tax_origin_state ? `Origin ${store.tax_origin_state}` : "Setup required"}
+            description="Server-side checkout pricing uses this store origin and the buyer's destination."
+          >
+            <div className="flex flex-wrap items-end gap-3 py-2">
+              <label className="grid gap-1.5 text-[13px] text-neutral-500">
+                Merchant origin state
+                <input
+                  type="text"
+                  value={taxOrigin}
+                  onChange={(event) => setTaxOrigin(event.target.value.toUpperCase().slice(0, 2))}
+                  maxLength={2}
+                  placeholder="KA"
+                  disabled={storeLoading || demoMode || store?.role !== "owner"}
+                  className={`${APPLE_INPUT} w-24 uppercase`}
+                  aria-label="Merchant origin state code"
+                />
+              </label>
+              <button
+                onClick={() => void handleSaveTaxOrigin()}
+                disabled={storeLoading || taxOriginSaving || demoMode || store?.role !== "owner" || !taxOrigin}
+                className={PRIMARY_PILL}
+              >
+                <Save size={13} /> {taxOriginSaving ? "Saving…" : "Save state"}
+              </button>
+            </div>
+            <p className="text-[12px] leading-relaxed text-neutral-500">
+              Checkout requires the buyer's two-letter destination state and six-digit pincode. The backend calculates tax and shipping; agent-supplied totals and merchant origin are rejected.
+            </p>
+            {demoMode && <p className="mt-2 text-[12px] text-amber-700">Demo mode uses a fixed sample origin. Changes are disabled and are not saved.</p>}
+            {taxOriginMessage && <p role="status" className="mt-2 text-[12px] text-neutral-600">{taxOriginMessage}</p>}
+            {!storeLoading && !store?.tax_origin_state && !demoMode && (
+              <p className="mt-2 text-[12px] text-amber-700">Set this before checkout can be priced or authorized.</p>
+            )}
           </Section>
 
           {/* Selling — the editable policy core (full editor lives in Selling Rules) */}

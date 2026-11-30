@@ -152,6 +152,9 @@ class MerchantRegistry:
         repo = MerchantRepository(engine=self._engine)
         if repo.get(DEMO_MERCHANT_ID) is None:
             repo.create(DEMO_MERCHANT_ID, "Sellable store")
+        demo = repo.get(DEMO_MERCHANT_ID)
+        if demo is not None and not demo.tax_origin_state:
+            repo.set_tax_origin_state(DEMO_MERCHANT_ID, "KA")
         seed_demo_catalog_if_empty(engine=self._engine)
 
     def create_merchant(self, *, name: str) -> tuple[str, MerchantPolicy]:

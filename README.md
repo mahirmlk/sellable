@@ -237,7 +237,7 @@ The full reference with request shapes lives in [docs/API.md](docs/API.md). The 
 | `/commerce/quotes/negotiate` | POST | Propose within floor/round bounds |
 | `/commerce/promotions/evaluate` | POST | Eligibility + stacking over cart/checkout |
 | `/commerce/checkout` | POST | Lock cart → checkout session |
-| `/commerce/checkout/authorize` | POST | Validate → price → risk → authorize |
+| `/commerce/checkout/authorize` | POST | Require buyer destination; server prices tax + shipping → risk → authorize |
 | `/commerce/orders` | POST | Order from an authorized checkout (idempotent) |
 | `/commerce/orders/{id}` | GET | Authoritative order state |
 | `/commerce/shipping/quote` | POST | Serviceable options for a pincode |
@@ -275,6 +275,7 @@ capabilities) and `X-Delegation-Id` (bounded customer delegation);
 | Endpoint | Method | Description |
 |---|---|---|
 | `/console/store` | GET | The authenticated merchant's own store record |
+| `/console/store/tax-origin` | PUT | Owner-only merchant GST origin state configuration |
 | `/console/onboarding` | POST | Create the verified user's own merchant store |
 | `/console/onboarding/readiness` | GET | Activation checklist for the store |
 | `/console/agent-keys` | GET/POST | List agent API keys / issue a new one (plaintext shown once) |

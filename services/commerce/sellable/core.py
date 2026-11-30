@@ -91,7 +91,7 @@ from sellable.returns import ReturnService
 from sellable.risk import FraudService, RiskService
 from sellable.shipping import FulfillmentService, ShippingService
 from sellable.support import CaseService, build_escalation_payload
-from sellable.tax import TaxService
+from sellable.tax import TaxService, normalize_indian_state_code
 from sellable.tracing import Span, traced
 from sellable.trust import TrustService
 
@@ -1178,10 +1178,9 @@ class CommerceCore:
         checkout_id: str,
         *,
         trace_id: str,
-        merchant_state: str | None = None,
-        customer_state: str | None = None,
+        customer_state: str,
         method: ShippingMethod = ShippingMethod.STANDARD,
-        pincode: str = "",
+        pincode: str,
     ) -> Checkout:
         """Compute deterministic tax + shipping for a PRICED checkout and
         re-price with them. Free-shipping promotions zero the standard
@@ -1189,6 +1188,18 @@ class CommerceCore:
         checkout = self.checkout_service.get_checkout(checkout_id, self.merchant_scope)
         if checkout.status is not CheckoutStatus.PRICED:
             raise ValueError("checkout must be PRICED before tax and shipping apply")
+        merchant = self.merchant_repo.get(self.merchant_scope)
+        merchant_state = merchant.tax_origin_state if merchant is not None else None
+        if not merchant_state:
+            raise ValueError("merchant owner must configure a tax origin state before checkout")
+        merchant_state = normalize_indian_state_code(
+            merchant_state, label="merchant tax origin"
+        )
+        customer_state = normalize_indian_state_code(
+            customer_state, label="destination state"
+        )
+        if len(pincode) != 6 or not pincode.isascii() or not pincode.isdigit():
+            raise ValueError("destination pincode must contain exactly six digits")
         cart_lines = [
             CartLine(sku=l.sku, quantity=l.quantity, unit_price_paise=l.unit_price_paise)
             for l in checkout.lines

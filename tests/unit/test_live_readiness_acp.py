@@ -325,8 +325,8 @@ def test_acp_route_serves_authorized_checkout(isolated_env):
         ).json()["checkout_id"]
         authorized = client.post(
             "/commerce/checkout/authorize",
-            json={"checkout_id": checkout_id, "merchant_state": "KA",
-                  "customer_state": "KA", "shipping_method": "standard",
+            json={"checkout_id": checkout_id, "customer_state": "KA",
+                  "shipping_method": "standard",
                   "pincode": "560001"},
             headers=DEMO_H,
         )
