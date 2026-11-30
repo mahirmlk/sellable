@@ -33,6 +33,27 @@ class ProtocolError(ValueError):
         self.reason_code = reason_code
 
 
+def require_json_integer(
+    value: object,
+    field_name: str,
+    *,
+    minimum: int | None = None,
+) -> int:
+    """Validate an integer from untrusted JSON without Python coercion.
+
+    Booleans are integer subclasses; int() also truncates floats and accepts
+    numeric strings. API boundaries must reject these representations.
+    """
+    if type(value) is not int or (minimum is not None and value < minimum):
+        constraint = f" at least {minimum}" if minimum is not None else ""
+        raise ProtocolError(
+            422,
+            "INVALID_INTEGER",
+            f"{field_name} must be an integer{constraint}",
+        )
+    return value
+
+
 def require_capability(sessions, core, ctx: ProtocolContext, capability_id: str) -> None:
     """Gate one call on the negotiated session set. Calls without a
     session (direct REST trust) skip negotiation but never skip

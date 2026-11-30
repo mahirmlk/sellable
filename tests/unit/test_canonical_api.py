@@ -420,6 +420,56 @@ def test_mcp_bridge(commerce_core: CommerceCore) -> None:
         app.dependency_overrides.clear()
 
 
+@pytest.mark.parametrize("bad_amount", [True, 1.5, "65000"])
+@pytest.mark.parametrize(
+    ("path", "body", "field"),
+    [
+        ("/commerce/quotes/negotiate", {"quote_id": "quo_unknown", "proposed_total_paise": None}, "proposed_total_paise"),
+        ("/commerce/refunds/requests", {"order_id": "ord_unknown", "amount_paise": None, "reason": "test"}, "amount_paise"),
+        ("/commerce/checkout/authorize", {"checkout_id": "chk_unknown", "tax_total_paise": None}, "tax_total_paise"),
+        ("/commerce/checkout/authorize", {"checkout_id": "chk_unknown", "shipping_total_paise": None}, "shipping_total_paise"),
+    ],
+)
+def test_rest_money_fields_reject_coerced_integers(
+    commerce_core: CommerceCore, path: str, body: dict, field: str, bad_amount
+) -> None:
+    from sellable.main import app
+
+    client = _client(commerce_core)
+    try:
+        body = dict(body)
+        body[field] = bad_amount
+        response = client.post(path, json=body, headers=H)
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"]["reason_code"] == "INVALID_INTEGER"
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("refund_request", {"order_id": "ord_unknown", "amount_paise": True, "reason": "test"}),
+        ("quote_negotiate", {"quote_id": "quo_unknown", "proposed_total_paise": 1.5}),
+        ("cart_mutate", {"cart_id": "crt_unknown", "op": "add", "sku": "sku_unknown", "quantity": 1, "expected_version": 2.5}),
+    ],
+)
+def test_mcp_money_and_inventory_fields_reject_coerced_integers(
+    commerce_core: CommerceCore, tool: str, arguments: dict
+) -> None:
+    from sellable.main import app
+
+    client = _client(commerce_core)
+    try:
+        response = client.post(
+            "/mcp/call", json={"tool": tool, "arguments": arguments}, headers=H
+        )
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"]["reason_code"] == "INVALID_INTEGER"
+    finally:
+        app.dependency_overrides.clear()
+
+
 def test_a2a_bridge(commerce_core: CommerceCore) -> None:
     from sellable.main import app
 
