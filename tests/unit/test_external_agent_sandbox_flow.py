@@ -287,33 +287,79 @@ def test_rest_sandbox_purchase_end_to_end(
             json={
                 "agent_id": "buyer_external_01",
                 "protocol": "ucp",
-                "capabilities": ["catalog.search", "cart.write", "checkout.write", "order.read"],
+                "capabilities": [
+                    "catalog.search",
+                    "catalog.lookup",
+                    "cart.write",
+                    "quotes.create",
+                    "quotes.negotiate",
+                    "checkout.create",
+                    "checkout.authorize",
+                    "orders.create",
+                    "orders.read",
+                ],
             },
             headers={**H, "X-Protocol": "ucp"},
         )
         assert negotiate.status_code == 200, negotiate.text
+        agent_headers = {
+            **H,
+            "X-Protocol": "ucp",
+            "X-Session-Id": negotiate.json()["session_id"],
+        }
 
-        # 2. Catalog → cart → checkout → authorize (canonical services).
-        search = client.post("/commerce/search", json={"query": "case"}, headers=H)
+        # 2. Discover, negotiate an offer, then create checkout using the
+        # accepted quote through the capability-negotiated UCP session.
+        search = client.post(
+            "/commerce/search", json={"query": "case"}, headers=agent_headers
+        )
         assert search.status_code == 200 and search.json()
 
-        lookup = client.post("/commerce/catalog/lookup", json={"sku": SKU}, headers=H)
+        lookup = client.post(
+            "/commerce/catalog/lookup", json={"sku": SKU}, headers=agent_headers
+        )
         assert lookup.status_code == 200
         assert lookup.json()["sku"] == SKU
 
-        cart_id = client.post("/commerce/cart", json={"customer_id": "buyer-test-user"}, headers=H).json()["cart_id"]
+        cart_response = client.post(
+            "/commerce/cart",
+            json={"customer_id": "buyer-test-user"},
+            headers=agent_headers,
+        )
+        assert cart_response.status_code == 200, cart_response.text
+        cart_id = cart_response.json()["cart_id"]
         add = client.post(
             "/commerce/cart/items",
             json={"cart_id": cart_id, "op": "add", "sku": SKU, "quantity": 1, "expected_version": 1},
-            headers=H,
+            headers=agent_headers,
         )
         assert add.status_code == 200, add.text
 
-        checkout_id = client.post(
-            "/commerce/checkout", json={"cart_id": cart_id}, headers=H
-        ).json()["checkout_id"]
+        quote_response = client.post(
+            "/commerce/quotes", json={"cart_id": cart_id}, headers=agent_headers
+        )
+        assert quote_response.status_code == 200, quote_response.text
+        quote_id = quote_response.json()["quote_id"]
+        offer = client.post(
+            "/commerce/quotes/negotiate",
+            json={"quote_id": quote_id, "proposed_total_paise": 65_000},
+            headers=agent_headers,
+        )
+        assert offer.status_code == 200, offer.text
+        assert offer.json()["outcome"] == "ACCEPTED"
+        assert offer.json()["quote"]["negotiated_subtotal_paise"] == 65_000
+
+        checkout_response = client.post(
+            "/commerce/checkout",
+            json={"cart_id": cart_id, "quote_id": quote_id},
+            headers=agent_headers,
+        )
+        assert checkout_response.status_code == 200, checkout_response.text
+        checkout_id = checkout_response.json()["checkout_id"]
         authorized = client.post(
-            "/commerce/checkout/authorize", json=_authorize_body(checkout_id), headers=H
+            "/commerce/checkout/authorize",
+            json=_authorize_body(checkout_id),
+            headers=agent_headers,
         )
         assert authorized.status_code == 200, authorized.text
         assert authorized.json()["status"] == "AUTHORIZED"
@@ -324,7 +370,7 @@ def test_rest_sandbox_purchase_end_to_end(
         order = client.post(
             "/commerce/orders",
             json={"checkout_id": checkout_id, "intent": _intent(), "idempotency_key": idem},
-            headers=H,
+            headers=agent_headers,
         )
         assert order.status_code == 200, order.text
         order_id = order.json()["order_id"]
@@ -332,7 +378,7 @@ def test_rest_sandbox_purchase_end_to_end(
         replayed = client.post(
             "/commerce/orders",
             json={"checkout_id": checkout_id, "intent": _intent(), "idempotency_key": idem},
-            headers=H,
+            headers=agent_headers,
         )
         assert replayed.status_code == 200, replayed.text
         assert replayed.json()["order_id"] == order_id
