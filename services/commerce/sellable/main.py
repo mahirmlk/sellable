@@ -1151,6 +1151,18 @@ def _require(body: dict, *fields: str) -> None:
         )
 
 
+def _require_json_integer(
+    value: object, field_name: str, *, minimum: int | None = None
+) -> int:
+    try:
+        return dispatch.require_json_integer(value, field_name, minimum=minimum)
+    except ProtocolError as error:
+        raise HTTPException(
+            status_code=error.status_code,
+            detail={"reason_code": error.reason_code, "detail": str(error)},
+        ) from error
+
+
 @app.post("/commerce/search", tags=["protocol-commerce"])
 @limiter.limit("60/minute")
 def commerce_search(
@@ -1218,7 +1230,8 @@ def commerce_recommendations(
     )
     return _protocol_call(
         dispatch.get_recommendations, commerce, session_service, ctx,
-        sku=str(body["sku"]), limit=int(body.get("limit") or 3),
+        sku=str(body["sku"]),
+        limit=_require_json_integer(body.get("limit", 3), "limit", minimum=1),
     )
 
 
@@ -1269,7 +1282,8 @@ def commerce_cart_items(
     return _protocol_call(
         dispatch.mutate_cart_item, commerce, session_service, ctx,
         cart_id=str(body["cart_id"]), op=str(body["op"]), sku=str(body["sku"]),
-        quantity=int(body["quantity"]), expected_version=int(body["expected_version"]),
+        quantity=_require_json_integer(body["quantity"], "quantity", minimum=1),
+        expected_version=_require_json_integer(body["expected_version"], "expected_version", minimum=1),
     )
 
 
@@ -1318,7 +1332,7 @@ def commerce_quote_negotiate(
     result = _protocol_call(
         dispatch.negotiate_quote, commerce, session_service, ctx,
         quote_id=str(body["quote_id"]),
-        proposed_total_paise=int(body["proposed_total_paise"]),
+        proposed_total_paise=_require_json_integer(body["proposed_total_paise"], "proposed_total_paise", minimum=1),
     )
     result["quote"] = _protocol_result(result["quote"])
     return result
@@ -1400,8 +1414,8 @@ def commerce_checkout_authorize(
         dispatch.authorize_checkout_pipeline, commerce, session_service, ctx,
         checkout_id=str(body["checkout_id"]),
         coupon_code=body.get("coupon_code"), channel=str(body.get("channel") or "agent"),
-        tax_total_paise=int(body.get("tax_total_paise") or 0),
-        shipping_total_paise=int(body.get("shipping_total_paise") or 0),
+        tax_total_paise=_require_json_integer(body.get("tax_total_paise", 0), "tax_total_paise", minimum=0),
+        shipping_total_paise=_require_json_integer(body.get("shipping_total_paise", 0), "shipping_total_paise", minimum=0),
         merchant_state=body.get("merchant_state"),
         customer_state=body.get("customer_state"),
         shipping_method=body.get("shipping_method"),
@@ -1541,7 +1555,8 @@ def commerce_refund_request(
     )
     return _protocol_call(
         dispatch.request_refund, commerce, session_service, ctx,
-        order_id=str(body["order_id"]), amount_paise=int(body["amount_paise"]),
+        order_id=str(body["order_id"]),
+        amount_paise=_require_json_integer(body["amount_paise"], "amount_paise", minimum=1),
         reason=str(body["reason"]), return_id=body.get("return_id"),
     )
 
@@ -2121,7 +2136,7 @@ def commerce_exchange_create(
         exchange = core.request_exchange(
             str(body["return_id"]),
             str(body["replacement_sku"]),
-            int(body["replacement_quantity"]),
+            _require_json_integer(body["replacement_quantity"], "replacement_quantity", minimum=1),
             trace_id=trace_id,
         )
     except ValueError as error:
