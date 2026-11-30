@@ -75,6 +75,25 @@ class MerchantRepository:
             )
             return list(session.scalars(query).all())
 
+    def list_page(
+        self, *, limit: int = 100, after_merchant_id: str | None = None
+    ) -> list[MerchantRecord]:
+        """Read a stable keyset page for maintenance sweeps.
+
+        Unlike ``list_all``, this has no tenant-count ceiling. Ordering by the
+        primary key means new merchants cannot shift offsets and cause a sweep
+        to skip existing tenants. A merchant created behind the cursor is
+        picked up on the next sweep.
+        """
+        with Session(self._engine) as session:
+            query = select(MerchantRecord)
+            if after_merchant_id is not None:
+                query = query.where(MerchantRecord.merchant_id > after_merchant_id)
+            query = query.order_by(MerchantRecord.merchant_id.asc()).limit(
+                max(1, min(limit, 500))
+            )
+            return list(session.scalars(query).all())
+
     def create(self, merchant_id: str, name: str) -> MerchantRecord:
         with Session(self._engine) as session:
             record = MerchantRecord(
