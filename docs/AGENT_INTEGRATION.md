@@ -161,6 +161,10 @@ POST /commerce/refunds/requests        # merchant-gated ask (never executes)
 POST /commerce/support/cases           # case-managed support
 ```
 
+Accepted quotes expire 30 minutes after creation. Start checkout before that
+deadline; after checkout creation, the checkout's own 30-minute window governs
+validation and authorization even if the originating quote later expires.
+
 Every canonical path is mirrored under `/v1/*` (e.g.
 `POST /v1/commerce/cart`) — same implementation, versioned address.
 
