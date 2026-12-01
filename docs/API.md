@@ -21,8 +21,12 @@ SELLABLE keeps two authentication surfaces separate (`WORKFLOW.md` §55):
 - **Agent-facing endpoints** (`/agent/*`, `/orders/*`) require an agent API key
   (`X-Agent-Key` header) or an HMAC-SHA256 signed request with
   `Authorization: Bearer <key>`, `X-Agent-Id`, `X-Timestamp`, `X-Nonce`, and
-  `X-Signature` headers. The signature binds `timestamp.nonce.agent_id.method.path.query.body-sha256`.
-  Nonces are claimed persistently, so replays fail across restarts and replicas.
+  `X-Signature-Version: v2` and `X-Signature` headers. V2 uses domain-separated
+  length-prefixed fields and binds the bearer-key hash, request, body, and
+  authorization context (`X-Delegation-Id`, `X-Session-Id`, `X-Protocol`,
+  `X-Customer-Id`, and `X-Trace-Id`). Legacy dotted v1 signatures are limited
+  to development/test. Nonces are claimed persistently, so replays fail across
+  restarts and replicas.
 - **Mutating agent routes require signed requests outside dev/test:**
   `/agent/orders.create`, `/agent/consents.request`, `/agent/buyer/run`,
   `/orders/{id}/payment`, `/orders/{id}/payment/retry` accept a static
@@ -473,7 +477,7 @@ The Orders page shows a truncation notice when the 500-row cap is hit
 | `/console/insights` · `/growth` | GET | Growth metrics (revenue counts PAID orders) |
 | `/console/policy` | GET/PUT | Read merchant policy / owner-only update (re-validates). GET reports `is_default: true` when no policy row exists yet (first-run defaults — review and save, not an error) |
 | `/console/onboarding/progress` | GET/PUT | Shared-wizard pointer: `{current_step, completed_steps[], data{}}`. GET returns the default first-step pointer (never 404); PUT validates step ids (unknown → 409) and merges per-step payloads. Tenant-scoped; demo mode never calls it (localStorage instead) |
-| `/console/onboarding/readiness` | GET | Readiness checks + `evidence` (`provider`, `payment_credentials_valid`, `webhook_last_verified_at`) + `live_blockers` (failing required checks gating live transactions). `payment_health` reflects validated credentials, not mere presence |
+| `/console/onboarding/readiness` | GET | Readiness checks + `evidence` (`provider`, `payment_credentials_valid`, `webhook_last_verified_at`) + `sandbox_blockers` (failing required checks for sandbox checkout). Live transactions are disabled; deprecated `live_blockers` is retained as a compatibility alias. `payment_health` reflects validated credentials, not mere presence |
 | `/catalog/products` | POST | Add a catalog product. SKU contract: `^[A-Z0-9-]+$`, max 64 chars (`contracts.py:93`); the catalog form validates client-side before POST (`app/dashboard/catalog/page.tsx:167-169`) |
 | `/agents/status` | GET | Agent + payment-rail health |
 | `/console/store` | GET | The authenticated merchant's own store record |
@@ -581,3 +585,4 @@ echoed when the caller supplies a valid one, minted otherwise
 (`services/commerce/sellable/tracing.py:78-90`). The console captures it as
 `ApiError.traceId` and shows it as `Reference: trc_…` on Settings/Selling
 rules errors for support.
+

@@ -1,7 +1,7 @@
 """Reference Buyer Agent proving the agent-to-agent discovery and quote loop.
 
 .. deprecated::
-    Target architecture (``SELLABLE_ARCHITECTURE.md`` §7, §55) runs **no
+    Target architecture (``architecture.md`` §7, §55) runs **no
     Buyer Agent as a core platform component** — external customer-side
     agents are clients of the Protocol Gateway, not in-process runtimes.
     This module is retained as a reference/external test client for evals
@@ -26,7 +26,6 @@ from agents.seller.agent import SellerAction, SellerDecision, SellerRequest
 from sellable.catalog import UnknownSkuError
 from sellable.contracts import (
     BuyerMission,
-    Consent,
     IntentMandate,
     LedgerActor,
     LedgerEvent,
@@ -358,16 +357,14 @@ class BuyerAgent:
         }
 
     def _request_consent(self, state: BuyerGraphState) -> dict[str, object]:
-        consent: Consent = self.tools.request_consent(
+        self.tools.request_consent(
             order_id=state["order_id"], trace_id=state["trace_id"]
         )
-        steps = [*state["steps"], "CONSENT"]
-        result = state["result"].model_copy(update={"consent_id": consent.consent_id, "steps": steps})
-        return {
-            "result": result,
-            "consent_id": consent.consent_id,
-            "steps": steps,
-        }
+        steps = [*state["steps"], "CONSENT_REQUESTED"]
+        result = state["result"].model_copy(
+            update={"consent_id": None, "steps": steps}
+        )
+        return {"result": result, "steps": steps}
 
     def verify_payment(self, order_id: str, *, trace_id: str | None = None) -> dict[str, object]:
         """Read the authoritative order state for a buyer order.

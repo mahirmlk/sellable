@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import Engine, delete, select
+from sqlalchemy import Engine, delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -29,11 +30,13 @@ from sellable.ledger.database import (
     AgentNonceRecord,
     BuyerMissionRecord,
     CatalogProductRecord,
+    InventoryReservationRecord,
     CheckoutSessionRecord,
     ConsentRecord,
     MerchantRecord,
     OrderRecord,
     RefundRecord,
+    WebhookDeliveryRecord,
     make_engine,
 )
 
@@ -72,6 +75,25 @@ class MerchantRepository:
             )
             return list(session.scalars(query).all())
 
+    def list_page(
+        self, *, limit: int = 100, after_merchant_id: str | None = None
+    ) -> list[MerchantRecord]:
+        """Read a stable keyset page for maintenance sweeps.
+
+        Unlike ``list_all``, this has no tenant-count ceiling. Ordering by the
+        primary key means new merchants cannot shift offsets and cause a sweep
+        to skip existing tenants. A merchant created behind the cursor is
+        picked up on the next sweep.
+        """
+        with Session(self._engine) as session:
+            query = select(MerchantRecord)
+            if after_merchant_id is not None:
+                query = query.where(MerchantRecord.merchant_id > after_merchant_id)
+            query = query.order_by(MerchantRecord.merchant_id.asc()).limit(
+                max(1, min(limit, 500))
+            )
+            return list(session.scalars(query).all())
+
     def create(self, merchant_id: str, name: str) -> MerchantRecord:
         with Session(self._engine) as session:
             record = MerchantRecord(
@@ -80,6 +102,21 @@ class MerchantRepository:
                 created_at=datetime.now(timezone.utc),
             )
             session.add(record)
+            session.commit()
+            return record
+
+    def set_tax_origin_state(
+        self, merchant_id: str, state: str
+    ) -> MerchantRecord | None:
+        """Persist the owner-configured origin used for authoritative GST."""
+        from sellable.tax import normalize_indian_state_code
+
+        normalized = normalize_indian_state_code(state, label="tax origin state")
+        with Session(self._engine, expire_on_commit=False) as session:
+            record = session.get(MerchantRecord, merchant_id)
+            if record is None:
+                return None
+            record.tax_origin_state = normalized
             session.commit()
             return record
 
@@ -171,7 +208,6 @@ class AgentApiKeyRepository:
 
 class OrderRepository:
     def __init__(self, engine: object | None = None) -> None:
-        from sqlalchemy import Engine
         self._engine = engine or make_engine()
 
     def save(self, order: Order) -> None:
@@ -329,6 +365,28 @@ class OrderRepository:
                 for r in records
             ]
 
+    def stale_unpaid_ids(self, merchant_id: str, before: datetime) -> list[str]:
+        """Unpaid orders past their stock hold window; callers cancel any live provider link first."""
+        with Session(self._engine) as session:
+            query = (
+                select(OrderRecord.order_id)
+                .where(OrderRecord.merchant_id == merchant_id)
+                .where(
+                    OrderRecord.status.in_(
+                        [
+                            OrderStatus.AWAITING_CONSENT.value,
+                            OrderStatus.CONSENTED.value,
+                            OrderStatus.PAYMENT_PENDING.value,
+                            OrderStatus.PAYMENT_FAILED.value,
+                        ]
+                    )
+                )
+                .where(OrderRecord.created_at < before)
+                .order_by(OrderRecord.created_at.asc())
+                .limit(5000)
+            )
+            return list(session.scalars(query).all())
+
     def status_counts(self, merchant_id: str | None = None) -> dict[str, int]:
         """Count orders per status in ONE grouped query.
 
@@ -404,12 +462,31 @@ class RefundRepository:
         )
 
     def save(self, refund: Refund) -> None:
+        priorities = {
+            RefundStatus.PENDING: 0,
+            RefundStatus.FAILED: 1,
+            RefundStatus.PROCESSED: 2,
+        }
         with Session(self._engine) as session:
-            existing = session.get(RefundRecord, refund.refund_id)
+            existing = session.scalar(
+                select(RefundRecord)
+                .where(RefundRecord.refund_id == refund.refund_id)
+                .with_for_update()
+            )
             if existing:
-                existing.provider_payment_id = refund.provider_payment_id
-                existing.provider_refund_id = refund.provider_refund_id
-                existing.status = refund.status.value
+                if (
+                    existing.provider_refund_id is not None
+                    and refund.provider_refund_id is not None
+                    and existing.provider_refund_id != refund.provider_refund_id
+                ):
+                    raise ValueError("Provider refund ID changed for an existing refund")
+                if refund.provider_payment_id is not None:
+                    existing.provider_payment_id = refund.provider_payment_id
+                if existing.provider_refund_id is None:
+                    existing.provider_refund_id = refund.provider_refund_id
+                current_status = RefundStatus(existing.status)
+                if priorities[refund.status] > priorities[current_status]:
+                    existing.status = refund.status.value
             else:
                 session.add(
                     RefundRecord(
@@ -446,6 +523,105 @@ class RefundRepository:
                 .order_by(RefundRecord.created_at)
             )
             return [self._to_refund(r) for r in session.scalars(query).all()]
+
+    def get(self, refund_id: str, merchant_id: str) -> Refund | None:
+        """One refund, merchant-scoped; foreign ids stay invisible."""
+        with Session(self._engine) as session:
+            record = session.get(RefundRecord, refund_id)
+            if record is None or record.merchant_id != merchant_id:
+                return None
+            return self._to_refund(record)
+
+
+    def for_provider_refund_id(self, provider_refund_id: str) -> Refund | None:
+        with Session(self._engine) as session:
+            record = session.scalars(
+                select(RefundRecord)
+                .where(RefundRecord.provider_refund_id == provider_refund_id)
+                .limit(1)
+            ).first()
+            return self._to_refund(record) if record else None
+
+    def match_ambiguous_provider_refund(
+        self,
+        *,
+        provider_payment_id: str,
+        order_id: str,
+        amount_paise: int,
+    ) -> Refund | None:
+        """Recover a timed-out create response only when one pending attempt matches."""
+        with Session(self._engine) as session:
+            query = (
+                select(RefundRecord)
+                .where(RefundRecord.order_id == order_id)
+                .where(RefundRecord.provider_payment_id == provider_payment_id)
+                .where(RefundRecord.amount_paise == amount_paise)
+                .where(RefundRecord.status == RefundStatus.PENDING.value)
+                .where(RefundRecord.provider_refund_id.is_(None))
+                .limit(2)
+            )
+            candidates = list(session.scalars(query).all())
+            return self._to_refund(candidates[0]) if len(candidates) == 1 else None
+
+    def reconcile_provider_status(
+        self,
+        *,
+        refund_id: str,
+        provider_refund_id: str,
+        status: RefundStatus,
+        delivery_key: str,
+    ) -> tuple[Refund | None, bool]:
+        """Atomically claim a signed provider event and advance refund state.
+
+        Event delivery and state change share one transaction. A repeat event
+        returns the current refund so processed settlement can be repaired if
+        a crash occurred after committing the refund state.
+        """
+        priorities = {
+            RefundStatus.PENDING.value: 0,
+            RefundStatus.FAILED.value: 1,
+            RefundStatus.PROCESSED.value: 2,
+        }
+        with Session(self._engine) as session:
+            session.add(
+                WebhookDeliveryRecord(
+                    delivery_key=delivery_key,
+                    received_at=datetime.now(timezone.utc),
+                )
+            )
+            try:
+                session.flush()
+            except IntegrityError:
+                session.rollback()
+                current = self.get_refund(refund_id)
+                return current, False
+
+            record = session.scalar(
+                select(RefundRecord)
+                .where(RefundRecord.refund_id == refund_id)
+                .with_for_update()
+            )
+            if record is None:
+                session.rollback()
+                return None, False
+            if (
+                record.provider_refund_id is not None
+                and record.provider_refund_id != provider_refund_id
+            ):
+                session.rollback()
+                raise ValueError("Provider refund ID does not match the stored refund")
+            record.provider_refund_id = provider_refund_id
+            current_status = RefundStatus(record.status)
+            changed = priorities[status.value] > priorities[current_status.value]
+            if changed:
+                record.status = status.value
+            session.commit()
+            return self._to_refund(record), changed
+
+    def get_refund(self, refund_id: str) -> Refund | None:
+        with Session(self._engine) as session:
+            record = session.get(RefundRecord, refund_id)
+            return self._to_refund(record) if record else None
 
 
 class NonceRepository:
@@ -739,6 +915,352 @@ class CheckoutSessionRepository:
             return self._to_session(record)
 
 
+class InsufficientStockError(ValueError):
+    """The merchant catalog does not have enough unreserved units."""
+
+
+class InventoryReservationConflict(ValueError):
+    """An order's idempotency key was reused with different inventory lines."""
+
+
+class InventoryRepository:
+    """Atomically reserve catalog stock and settle or release it once per order."""
+
+    def __init__(self, engine: object | None = None) -> None:
+        self._engine = engine or make_engine()
+
+    @staticmethod
+    def _normalized(lines: Sequence[tuple[str, int]]) -> dict[str, int]:
+        normalized: dict[str, int] = {}
+        for sku, quantity in lines:
+            if not sku or not isinstance(quantity, int) or quantity < 1:
+                raise ValueError("inventory lines require a SKU and positive integer quantity")
+            normalized[sku] = normalized.get(sku, 0) + quantity
+        if not normalized:
+            raise ValueError("an order must reserve at least one catalog item")
+        return normalized
+
+    @staticmethod
+    def _assert_same_order(
+        records: Sequence[InventoryReservationRecord],
+        expected: dict[str, int],
+    ) -> None:
+        actual = {record.sku: record.quantity for record in records}
+        if actual != expected or any(record.status not in {"RESERVED", "COMMITTED"} for record in records):
+            raise InventoryReservationConflict(
+                "order inventory reservation does not match the requested lines"
+            )
+
+    def has_unreserved_active_payment_orders(self) -> bool:
+        """Detect payment attempts from before inventory reservations were enabled.
+
+        The rollout must drain/cancel these provider links before this version
+        starts accepting traffic; a captured legacy payment cannot be safely
+        assigned stock after the fact.
+        """
+        reservation_exists = (
+            select(InventoryReservationRecord.reservation_id)
+            .where(
+                InventoryReservationRecord.merchant_id == OrderRecord.merchant_id,
+                InventoryReservationRecord.order_id == OrderRecord.order_id,
+                InventoryReservationRecord.status == "RESERVED",
+            )
+            .exists()
+        )
+        query = (
+            select(OrderRecord.order_id)
+            .where(
+                OrderRecord.status.in_(
+                    [OrderStatus.PAYMENT_PENDING.value, OrderStatus.PAYMENT_FAILED.value]
+                )
+            )
+            .where(~reservation_exists)
+            .limit(1)
+        )
+        with Session(self._engine) as session:
+            return session.scalar(query) is not None
+
+    def reserve_for_order(
+        self, merchant_id: str, order_id: str, lines: Sequence[tuple[str, int]]
+    ) -> None:
+        expected = self._normalized(lines)
+        try:
+            with Session(self._engine) as session:
+                existing = session.scalars(
+                    select(InventoryReservationRecord).where(
+                        InventoryReservationRecord.merchant_id == merchant_id,
+                        InventoryReservationRecord.order_id == order_id,
+                    )
+                ).all()
+                if existing:
+                    self._assert_same_order(existing, expected)
+                    return
+
+                for sku, quantity in sorted(expected.items()):
+                    row_id = f"{merchant_id}:{sku}"
+                    updated = session.execute(
+                        update(CatalogProductRecord)
+                        .where(
+                            CatalogProductRecord.id == row_id,
+                            CatalogProductRecord.merchant_id == merchant_id,
+                            (
+                                CatalogProductRecord.stock
+                                - CatalogProductRecord.reserved_stock
+                                - CatalogProductRecord.committed_stock
+                            ) >= quantity,
+                        )
+                        .values(
+                            reserved_stock=CatalogProductRecord.reserved_stock + quantity
+                        )
+                    )
+                    if updated.rowcount != 1:
+                        raise InsufficientStockError(
+                            f"insufficient stock for SKU {sku}"
+                        )
+                    session.add(
+                        InventoryReservationRecord(
+                            reservation_id=hashlib.sha256(
+                                f"{merchant_id}:{order_id}:{sku}".encode("utf-8")
+                            ).hexdigest(),
+                            merchant_id=merchant_id,
+                            order_id=order_id,
+                            sku=sku,
+                            quantity=quantity,
+                            status="RESERVED",
+                            created_at=datetime.now(timezone.utc),
+                        )
+                    )
+                session.commit()
+        except IntegrityError:
+            # Concurrent replay with the same order ID: the loser rolls back
+            # every stock decrement and accepts only an exact winning reservation.
+            with Session(self._engine) as session:
+                existing = session.scalars(
+                    select(InventoryReservationRecord).where(
+                        InventoryReservationRecord.merchant_id == merchant_id,
+                        InventoryReservationRecord.order_id == order_id,
+                    )
+                ).all()
+            if not existing:
+                raise
+            self._assert_same_order(existing, expected)
+
+    def commit_order(self, merchant_id: str, order_id: str) -> None:
+        """Transfer active holds into a durable local-sale offset."""
+        with Session(self._engine) as session:
+            records = session.scalars(
+                select(InventoryReservationRecord).where(
+                    InventoryReservationRecord.merchant_id == merchant_id,
+                    InventoryReservationRecord.order_id == order_id,
+                    InventoryReservationRecord.status == "RESERVED",
+                )
+            ).all()
+            for record in records:
+                claimed = session.execute(
+                    update(InventoryReservationRecord)
+                    .where(
+                        InventoryReservationRecord.reservation_id == record.reservation_id,
+                        InventoryReservationRecord.status == "RESERVED",
+                    )
+                    .values(status="COMMITTED")
+                )
+                if claimed.rowcount != 1:
+                    continue
+                committed = session.execute(
+                    update(CatalogProductRecord)
+                    .where(
+                        CatalogProductRecord.id == f"{merchant_id}:{record.sku}",
+                        CatalogProductRecord.merchant_id == merchant_id,
+                        CatalogProductRecord.reserved_stock >= record.quantity,
+                    )
+                    .values(
+                        reserved_stock=CatalogProductRecord.reserved_stock - record.quantity,
+                        committed_stock=CatalogProductRecord.committed_stock + record.quantity,
+                    )
+                )
+                if committed.rowcount != 1:
+                    raise RuntimeError(
+                        f"cannot commit inventory reservation for SKU {record.sku}"
+                    )
+            session.commit()
+
+    def acknowledge_source_order(self, merchant_id: str, order_id: str) -> list[str]:
+        """Clear committed offsets after an owner confirms the source applied this order.
+
+        Ordinary stock-count snapshots cannot identify which sales they include.
+        Only an explicit acknowledgement for the exact order may clear its offset.
+        Repeated acknowledgements are safe.
+        """
+        acknowledged_skus: list[str] = []
+        with Session(self._engine) as session:
+            records = session.scalars(
+                select(InventoryReservationRecord)
+                .where(
+                    InventoryReservationRecord.merchant_id == merchant_id,
+                    InventoryReservationRecord.order_id == order_id,
+                    InventoryReservationRecord.status == "COMMITTED",
+                )
+                .with_for_update()
+            ).all()
+            if not records:
+                existing = session.scalars(
+                    select(InventoryReservationRecord).where(
+                        InventoryReservationRecord.merchant_id == merchant_id,
+                        InventoryReservationRecord.order_id == order_id,
+                    )
+                ).all()
+                if existing and all(record.status == "ACKNOWLEDGED" for record in existing):
+                    return []
+                raise InventoryReservationConflict(
+                    "source acknowledgement requires committed inventory for this order"
+                )
+
+            for record in records:
+                updated = session.execute(
+                    update(CatalogProductRecord)
+                    .where(
+                        CatalogProductRecord.id == f"{merchant_id}:{record.sku}",
+                        CatalogProductRecord.merchant_id == merchant_id,
+                        CatalogProductRecord.committed_stock >= record.quantity,
+                    )
+                    .values(
+                        committed_stock=CatalogProductRecord.committed_stock - record.quantity
+                    )
+                )
+                if updated.rowcount != 1:
+                    raise RuntimeError(
+                        f"cannot acknowledge inventory for SKU {record.sku}"
+                    )
+                claimed = session.execute(
+                    update(InventoryReservationRecord)
+                    .where(
+                        InventoryReservationRecord.reservation_id == record.reservation_id,
+                        InventoryReservationRecord.status == "COMMITTED",
+                    )
+                    .values(status="ACKNOWLEDGED")
+                )
+                if claimed.rowcount != 1:
+                    raise InventoryReservationConflict(
+                        "inventory acknowledgement changed concurrently"
+                    )
+                acknowledged_skus.append(record.sku)
+            session.commit()
+        return acknowledged_skus
+
+    def release_order(self, merchant_id: str, order_id: str) -> list[str]:
+        """Restore units only for an aborted order; repeated calls are harmless."""
+        released_skus: list[str] = []
+        with Session(self._engine) as session:
+            records = session.scalars(
+                select(InventoryReservationRecord).where(
+                    InventoryReservationRecord.merchant_id == merchant_id,
+                    InventoryReservationRecord.order_id == order_id,
+                    InventoryReservationRecord.status == "RESERVED",
+                )
+            ).all()
+            for record in records:
+                claimed = session.execute(
+                    update(InventoryReservationRecord)
+                    .where(
+                        InventoryReservationRecord.reservation_id == record.reservation_id,
+                        InventoryReservationRecord.status == "RESERVED",
+                    )
+                    .values(status="RELEASED")
+                )
+                if claimed.rowcount != 1:
+                    continue
+                restored = session.execute(
+                    update(CatalogProductRecord)
+                    .where(
+                        CatalogProductRecord.id == f"{merchant_id}:{record.sku}",
+                        CatalogProductRecord.merchant_id == merchant_id,
+                        CatalogProductRecord.reserved_stock >= record.quantity,
+                    )
+                    .values(
+                        reserved_stock=CatalogProductRecord.reserved_stock - record.quantity
+                    )
+                )
+                if restored.rowcount != 1:
+                    raise RuntimeError(
+                        f"cannot release reservation: catalog SKU {record.sku} is missing"
+                    )
+                released_skus.append(record.sku)
+            session.commit()
+        return released_skus
+
+    def available_stock(self, merchant_id: str, sku: str) -> int | None:
+        with Session(self._engine) as session:
+            row = session.execute(
+                select(
+                    CatalogProductRecord.stock,
+                    CatalogProductRecord.reserved_stock,
+                    CatalogProductRecord.committed_stock,
+                ).where(
+                    CatalogProductRecord.id == f"{merchant_id}:{sku}",
+                    CatalogProductRecord.merchant_id == merchant_id,
+                    CatalogProductRecord.sku == sku,
+                )
+            ).first()
+        if row is None:
+            return None
+        return max(0, row[0] - row[1] - row[2])
+
+    def status_for_order(self, merchant_id: str, order_id: str) -> dict[str, str]:
+        with Session(self._engine) as session:
+            records = session.scalars(
+                select(InventoryReservationRecord).where(
+                    InventoryReservationRecord.merchant_id == merchant_id,
+                    InventoryReservationRecord.order_id == order_id,
+                )
+            ).all()
+            return {record.sku: record.status for record in records}
+
+
+    def reconcile_aborted_orders(self, merchant_id: str) -> int:
+        """Release reservations left behind by a crash after an abort transition."""
+        with Session(self._engine) as session:
+            order_ids = session.scalars(
+                select(InventoryReservationRecord.order_id)
+                .join(
+                    OrderRecord,
+                    OrderRecord.order_id == InventoryReservationRecord.order_id,
+                )
+                .where(
+                    InventoryReservationRecord.merchant_id == merchant_id,
+                    InventoryReservationRecord.status == "RESERVED",
+                    OrderRecord.merchant_id == merchant_id,
+                    OrderRecord.status == OrderStatus.ABORTED.value,
+                )
+                .distinct()
+            ).all()
+        for order_id in order_ids:
+            self.release_order(merchant_id, order_id)
+        return len(order_ids)
+
+    def release_orphaned_reservations(
+        self, merchant_id: str, *, before: datetime
+    ) -> int:
+        """Recover reservations committed before a process died before order insert."""
+        order_exists = select(OrderRecord.order_id).where(
+            OrderRecord.order_id == InventoryReservationRecord.order_id,
+            OrderRecord.merchant_id == InventoryReservationRecord.merchant_id,
+        ).exists()
+        with Session(self._engine) as session:
+            order_ids = session.scalars(
+                select(InventoryReservationRecord.order_id)
+                .where(
+                    InventoryReservationRecord.merchant_id == merchant_id,
+                    InventoryReservationRecord.status == "RESERVED",
+                    InventoryReservationRecord.created_at < before,
+                    ~order_exists,
+                )
+                .distinct()
+            ).all()
+        for order_id in order_ids:
+            self.release_order(merchant_id, order_id)
+        return len(order_ids)
+
+
 class CatalogRepository:
     """DB-backed, per-merchant product catalog (the real source of truth)."""
 
@@ -765,7 +1287,7 @@ class CatalogRepository:
                     description=r.description,
                     price_paise=r.price_paise,
                     floor_paise=r.floor_paise,
-                    stock=r.stock,
+                    stock=max(0, r.stock - r.reserved_stock - r.committed_stock),
                     category=r.category,
                     attributes=r.attributes or {},
                 )
@@ -985,7 +1507,6 @@ class BuyerMissionRepository:
 
 class ConsentRepository:
     def __init__(self, engine: object | None = None) -> None:
-        from sqlalchemy import Engine
         self._engine = engine or make_engine()
 
     def save(self, consent: Consent) -> None:
@@ -1160,6 +1681,22 @@ class DelegationRepository:
             record.revoked_at = datetime.now(timezone.utc)
             session.commit()
             return _delegation_to_grant(record)
+
+    def list_for_merchant(
+        self, merchant_id: str, *, customer_id: str | None = None
+    ) -> list[Any]:
+        """All grants for a merchant, newest first (console lifecycle surface)."""
+        with Session(self._engine) as session:
+            query = (
+                select(self._record_cls)
+                .where(self._record_cls.merchant_id == merchant_id)
+                .order_by(self._record_cls.created_at.desc())
+            )
+            if customer_id is not None:
+                query = query.where(
+                    self._record_cls.principal_customer_id == customer_id
+                )
+            return [_delegation_to_grant(r) for r in session.scalars(query).all()]
 
     def history_for_principal(self, merchant_id: str, customer_id: str) -> list[Any]:
         """All grants (active and revoked) where the customer is principal —
@@ -1855,6 +2392,17 @@ class PromotionRepository:
                 )
             )
             return [_promotion_to_contract(r) for r in session.scalars(query).all()]
+
+    def redemptions_since(self, merchant_id: str, since) -> list[Any]:
+        """Redemption rows in a window (§24.4 promotion-abuse input)."""
+        with Session(self._engine) as session:
+            query = (
+                select(self._redemption_cls)
+                .where(self._redemption_cls.merchant_id == merchant_id)
+                .where(self._redemption_cls.created_at >= since)
+                .order_by(self._redemption_cls.created_at.desc())
+            )
+            return list(session.scalars(query).all())
 
     def record_redemption(
         self, *, promotion_id: str, merchant_id: str, checkout_id: str, discount_paise: int
@@ -2769,6 +3317,36 @@ class ObservabilityRepository:
                 "tool_failures": sum(1 for t in tools if t.status != "OK"),
             }
 
+    def list_model_calls(self, merchant_id: str, *, limit: int = 500) -> list[dict[str, Any]]:
+        """Model-level telemetry rows (§29.1), newest first, merchant-scoped
+        via the owning run."""
+        from sqlalchemy import select
+
+        with Session(self._engine) as session:
+            rows = session.scalars(
+                select(self._model_cls)
+                .where(self._model_cls.merchant_id == merchant_id)
+                .order_by(self._model_cls.created_at.desc())
+                .limit(limit)
+            ).all()
+            return [
+                {
+                    "call_id": r.call_id,
+                    "run_id": r.run_id,
+                    "provider": r.provider,
+                    "model": r.model,
+                    "input_tokens": r.input_tokens,
+                    "output_tokens": r.output_tokens,
+                    "estimated_cost_usd": r.estimated_cost_usd,
+                    "latency_ms": r.latency_ms,
+                    "finish_reason": r.finish_reason,
+                    "error": r.error,
+                    "retry_count": r.retry_count,
+                    "fallback_used": r.fallback_used,
+                }
+                for r in rows
+            ]
+
     def list_runs(self, merchant_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
         """Recent agent runs for operations triage, newest first."""
         with Session(self._engine) as session:
@@ -3237,16 +3815,33 @@ class IdentityLinkRepository:
                 return None
             return _link_to_contract(record)
 
+    def any_for_customer(self, merchant_id: str, customer_id: str) -> bool:
+        """True when the customer has any identity-link row (any status) —
+        the §12.1 known_customer evidence."""
+        with Session(self._engine) as session:
+            record = session.scalars(
+                select(self._record_cls)
+                .where(self._record_cls.merchant_id == merchant_id)
+                .where(self._record_cls.customer_id == customer_id)
+                .limit(1)
+            ).first()
+            return record is not None
+
     def linked_for_customer(
         self, merchant_id: str, customer_id: str, *, agent_id: str | None = None
     ) -> list[Any]:
-        """LINKED identities for a customer (optionally via one agent)."""
+        """LINKED identities for a customer (optionally via one agent).
+
+        Expired links are excluded here so a stale LINKED row can never
+        re-authenticate a customer (§12.1: trust levels require a live link).
+        """
         with Session(self._engine) as session:
             query = (
                 select(self._record_cls)
                 .where(self._record_cls.merchant_id == merchant_id)
                 .where(self._record_cls.customer_id == customer_id)
                 .where(self._record_cls.status == "LINKED")
+                .where(self._record_cls.expires_at > datetime.now(timezone.utc))
             )
             if agent_id is not None:
                 query = query.where(self._record_cls.agent_id == agent_id)
@@ -3374,11 +3969,24 @@ class NotificationRepository:
         body: str = "",
         urgency: str = "NORMAL",
         trace_id: str | None = None,
-    ) -> str:
+        dedupe_key: str | None = None,
+    ) -> str | None:
+        """Persist one feed entry. With a ``dedupe_key``, an existing row for
+        the same (merchant, key) wins: at-least-once bus delivery must not
+        duplicate the merchant feed. Returns None on a duplicate."""
         from sellable.contracts import new_id
 
-        notification_id = new_id("ntf")
         with Session(self._engine) as session:
+            if dedupe_key is not None:
+                existing = session.scalars(
+                    select(self._record_cls)
+                    .where(self._record_cls.merchant_id == merchant_id)
+                    .where(self._record_cls.dedupe_key == dedupe_key)
+                    .limit(1)
+                ).first()
+                if existing is not None:
+                    return None
+            notification_id = new_id("ntf")
             session.add(
                 self._record_cls(
                     notification_id=notification_id,
@@ -3390,6 +3998,7 @@ class NotificationRepository:
                     urgency=urgency,
                     status="SENT" if channel == "inapp" else "PENDING",
                     trace_id=trace_id,
+                    dedupe_key=dedupe_key,
                     created_at=datetime.now(timezone.utc),
                 )
             )

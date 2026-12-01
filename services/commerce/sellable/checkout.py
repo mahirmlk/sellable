@@ -8,8 +8,9 @@ inventory, live delegation) and appended to the checkout event log.
 Once AUTHORIZED the price snapshot is hash-bound: any material drift must
 cancel and restart, never silently re-price (§14.5).
 
-Risk evaluation is a recorded pass-through until the Phase 3 risk engine
-lands; the hook point (``review_risk`` + ``risk_reference``) is stable.
+Risk evaluation runs through the deterministic ``RiskService`` at
+``checkout_authorize`` (BLOCK rejects, REQUIRE_* holds); the hook point
+(``review_risk`` + ``risk_reference``) is stable.
 Promotion redemptions are recorded only at completion, so priced-but-
 abandoned checkouts never consume promotion budget.
 """
@@ -23,6 +24,7 @@ from datetime import datetime, timedelta
 from sellable.authorization import AuthorizationService
 from sellable.catalog import CatalogService
 from sellable.contracts import (
+    Cart,
     CartLine,
     Checkout,
     CheckoutLine,
@@ -56,6 +58,13 @@ class CheckoutError(ValueError):
 
 class CheckoutNotFoundError(CheckoutError, LookupError):
     """No such checkout for this merchant (foreign ids stay invisible)."""
+
+
+class CheckoutHoldError(CheckoutError):
+    """A delegation approval gate (REQUIRE_CUSTOMER/REQUIRE_HUMAN, §14.4)
+    blocks the checkout. Fail-closed: the checkout never advances to
+    AUTHORIZED until the required approval exists; the caller surfaces the
+    hold instead of retrying blindly."""
 
 
 class CheckoutService:
@@ -146,7 +155,7 @@ class CheckoutService:
         if not lines:
             raise CheckoutError("cannot check out an empty cart")
         if quote_id is not None:
-            lines = self._negotiated_lines(quote_id, merchant_id, cart_id)
+            lines = self._negotiated_lines(quote_id, merchant_id, cart)
         subtotal = sum(line.quantity * line.unit_price_paise for line in lines)
         checkout = Checkout(
             merchant_id=merchant_id,
@@ -201,10 +210,13 @@ class CheckoutService:
                 categories=self._line_categories(checkout.lines),
             )
             if decision.outcome is AuthorizationOutcome.DENY:
-                rejected = self._move(checkout, CheckoutStatus.REJECTED, "checkout.rejected")
+                self._move(checkout, CheckoutStatus.REJECTED, "checkout.rejected")
                 raise CheckoutError(
                     f"delegation rejected checkout: {decision.reason_code}"
                 ) from None
+            # REQUIRE_* deliberately does NOT hold at validate: pricing must
+            # complete so approval sees the authoritative total. The approval
+            # gate (§14.4) is enforced at authorize.
         return self._move(checkout, CheckoutStatus.VALIDATED, "checkout.validated")
 
     # ------------------------------------------------------------------
@@ -225,10 +237,64 @@ class CheckoutService:
             checkout_id, merchant_id, {CheckoutStatus.VALIDATED, CheckoutStatus.PRICED}
         )
         self._require_fresh(checkout)
-        cart_lines = [
-            CartLine(sku=l.sku, quantity=l.quantity, unit_price_paise=l.unit_price_paise)
-            for l in checkout.lines
-        ]
+        negotiated_units: dict[str, int] = {}
+        cart_lines: list[CartLine] = []
+        quote_lines: dict[str, tuple[int, int, int]] = {}
+        if checkout.quote_id is not None:
+            if self._quotes is None:
+                raise CheckoutError("quotes are not configured")
+            from sellable.quotes import QuoteService as _QuoteService
+
+            quote = _QuoteService(
+                self._catalog, self._quotes, self._policy_stub()
+            ).get_quote(checkout.quote_id, merchant_id)
+            from sellable.contracts import QuoteStatus
+
+            if quote.status is not QuoteStatus.ACCEPTED:
+                raise CheckoutError("quote is no longer accepted")
+            quote_lines = {
+                line.sku: (
+                    line.quantity,
+                    line.base_unit_paise,
+                    line.negotiated_unit_paise,
+                )
+                for line in quote.lines
+            }
+            if len(quote_lines) != len(quote.lines):
+                raise CheckoutError("quote contains duplicate SKU lines")
+
+        for line in checkout.lines:
+            if checkout.quote_id is not None:
+                # Bind checkout pricing to the accepted quote snapshot. Never
+                # replace a stale quoted base with today's catalog price.
+                product = self._catalog.get(line.sku)
+                quote_snapshot = quote_lines.get(line.sku)
+                if (
+                    quote_snapshot is None
+                    or quote_snapshot[0] != line.quantity
+                    or quote_snapshot[1] != product.price_paise
+                    or quote_snapshot[2] != line.unit_price_paise
+                ):
+                    raise CheckoutError(
+                        "accepted quote snapshot changed; restart checkout"
+                    )
+                cart_lines.append(
+                    CartLine(
+                        sku=line.sku,
+                        quantity=line.quantity,
+                        unit_price_paise=quote_snapshot[1],
+                    )
+                )
+                if line.unit_price_paise != quote_snapshot[1]:
+                    negotiated_units[line.sku] = line.unit_price_paise
+            else:
+                cart_lines.append(
+                    CartLine(
+                        sku=line.sku,
+                        quantity=line.quantity,
+                        unit_price_paise=line.unit_price_paise,
+                    )
+                )
         candidates = self._promotions.active_for_merchant(merchant_id)
         usage = self._promotions.usage(merchant_id)
         promo_lines = [
@@ -255,6 +321,7 @@ class CheckoutService:
         try:
             breakdown = self._pricing.price(
                 cart_lines,
+                negotiated_units=negotiated_units or None,
                 promotion=promotion,
                 tax_total_paise=tax_total_paise,
                 shipping_total_paise=shipping_total_paise,
@@ -320,6 +387,10 @@ class CheckoutService:
                 raise CheckoutError(
                     f"delegation rejected checkout: {decision.reason_code}"
                 )
+            if decision.outcome is not AuthorizationOutcome.ALLOW:
+                # Same fail-closed rule as validate (§14.4): an approval-gated
+                # delegation cannot reach AUTHORIZED by retrying the pipeline.
+                raise CheckoutHoldError(decision.outcome.value, decision.reason_code)
             authorization_id = decision.decision_id
         authorized = checkout.model_copy(
             update={
@@ -420,7 +491,9 @@ class CheckoutService:
     # Internals
     # ------------------------------------------------------------------
 
-    def _negotiated_lines(self, quote_id: str, merchant_id: str, cart_id: str) -> list[CheckoutLine]:
+    def _negotiated_lines(
+        self, quote_id: str, merchant_id: str, cart: Cart
+    ) -> list[CheckoutLine]:
         from sellable.quotes import QuoteError, QuoteService as _QuoteService
 
         if self._quotes is None:
@@ -432,10 +505,23 @@ class CheckoutService:
             raise CheckoutError(str(error)) from error
         from sellable.contracts import QuoteStatus
 
-        if quote.cart_id != cart_id:
+        if quote.cart_id != cart.cart_id:
             raise CheckoutError("quote does not belong to this cart")
+        quote_snapshot = sorted(
+            (line.sku, line.quantity, line.base_unit_paise) for line in quote.lines
+        )
+        cart_snapshot = sorted(
+            (line.sku, line.quantity, line.unit_price_paise) for line in cart.items
+        )
+        if quote_snapshot != cart_snapshot:
+            raise CheckoutError("quote cart snapshot no longer matches the cart")
         if quote.status is not QuoteStatus.ACCEPTED:
             raise CheckoutError("quote is not accepted")
+        # Quote expiry bounds when a new checkout may be started. Once the
+        # checkout owns this accepted price snapshot, its independent checkout
+        # TTL governs validation and authorization.
+        if utc_now() >= quote.expires_at:
+            raise CheckoutError("accepted quote has expired; restart negotiation")
         return [
             CheckoutLine(
                 sku=line.sku,

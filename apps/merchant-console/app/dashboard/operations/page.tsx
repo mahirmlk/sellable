@@ -505,7 +505,7 @@ export default function OperationsPage() {
                   : "border-amber-600/20 bg-amber-50 text-amber-800"
               }`}
             >
-              {readiness.activation_ready ? "READY" : `STAGE ${readiness.stage}`}
+              {readiness.activation_ready ? "SANDBOX READY" : `STAGE ${readiness.stage}`}
             </span>
           )}
         </h2>

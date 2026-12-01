@@ -1,4 +1,4 @@
--- Phase 8 connectors (SELLABLE_ARCHITECTURE.md §3, §38 merchant_connectors).
+-- Phase 8 connectors (architecture.md §3, §38 merchant_connectors).
 --
 -- New table (created by SQLAlchemy Base.metadata.create_all; this file
 -- sets the Supabase posture to match all earlier migrations):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from collections.abc import Callable, Sequence
 from datetime import timedelta
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from sellable.contracts import (
     CheckoutStatus,
     Consent,
     ConsentStatus,
+    ExchangeStatus,
     EscalationPayload,
     FulfillmentStatus,
     IntentMandate,
@@ -69,6 +71,8 @@ from sellable.repositories import (
     DelegationRepository,
     FraudRepository,
     FulfillmentRepository,
+    InventoryRepository,
+    InventoryReservationConflict,
     IdentityLinkRepository,
     MerchantOnboardingRepository,
     MerchantRepository,
@@ -88,7 +92,7 @@ from sellable.returns import ReturnService
 from sellable.risk import FraudService, RiskService
 from sellable.shipping import FulfillmentService, ShippingService
 from sellable.support import CaseService, build_escalation_payload
-from sellable.tax import TaxService
+from sellable.tax import TaxService, normalize_indian_state_code
 from sellable.tracing import Span, traced
 from sellable.trust import TrustService
 
@@ -126,6 +130,7 @@ class CommerceCore:
         policy: MerchantPolicy,
         ledger: LedgerRepository,
         order_repo: OrderRepository | None = None,
+        inventory_repo: InventoryRepository | None = None,
         consent_repo: ConsentRepository | None = None,
         consent_service: ConsentService | None = None,
         policy_engine: PolicyEngine | None = None,
@@ -171,6 +176,7 @@ class CommerceCore:
         self.policy = policy
         self.ledger = ledger
         self.order_repo = order_repo or OrderRepository(engine=engine)
+        self.inventory_repo = inventory_repo or InventoryRepository(engine=engine)
         self.consent_repo = consent_repo or ConsentRepository(engine=engine)
         self.consent_service = consent_service or ConsentService()
         self.policy_engine = policy_engine or PolicyEngine()
@@ -215,7 +221,11 @@ class CommerceCore:
             self.fulfillment_repo
         )
         self.return_service = return_service or ReturnService(
-            catalog, self.return_repo, self.order_repo, self.fulfillment_repo
+            catalog,
+            self.return_repo,
+            self.order_repo,
+            self.fulfillment_repo,
+            self.inventory_repo,
         )
         self.agent_repo = agent_repo or AgentIdentityRepository(engine=engine)
         self.merchant_repo = merchant_repo or MerchantRepository(engine=engine)
@@ -253,8 +263,12 @@ class CommerceCore:
         )
         self.case_service = case_service or CaseService(self.case_repo)
         self._idempotency_keys: dict[str, str] = {}
-        self._order_lock = threading.Lock()
+        # Reentrant because expiry holds this lock through the guarded abort transition.
+        self._order_lock = threading.RLock()
         self.merchant_scope = merchant_scope or policy.merchant_id
+        # Seed only missing catalog rows for direct/local core construction. Existing
+        # merchant inventory remains authoritative and is never overwritten here.
+        CatalogRepository(engine=engine).add_many(catalog.all())
 
         # Hydrate from database
         self._hydrate()
@@ -578,6 +592,37 @@ class CommerceCore:
         )
         return priced
 
+    def _promotion_redemptions_for_customer(
+        self, customer_id: str | None, *, window_minutes: int = 24 * 60
+    ) -> int:
+        """Redemptions by one customer inside the window (§24.4 input).
+
+        Redemption rows carry a checkout, not a customer, so the window scan
+        maps through the checkout's customer attribution. Bounded and
+        best-effort: a lookup failure counts zero, never blocks commerce.
+        """
+        if not customer_id:
+            return 0
+        try:
+            from datetime import timedelta
+
+            from sellable.contracts import utc_now
+
+            since = utc_now() - timedelta(minutes=window_minutes)
+            redemptions = self.promotion_repo.redemptions_since(
+                self.merchant_scope, since
+            )
+            count = 0
+            for redemption in redemptions[:200]:
+                checkout = self.checkout_repo.get(
+                    redemption.checkout_id, self.merchant_scope
+                )
+                if checkout is not None and checkout.customer_id == customer_id:
+                    count += 1
+            return count
+        except Exception:  # noqa: BLE001 — risk inputs are additive
+            return 0
+
     @traced("checkout.authorize")
     def checkout_authorize(self, checkout_id: str, *, trace_id: str) -> Checkout:
         from sellable.contracts import CheckoutStatus as _CheckoutStatus
@@ -594,6 +639,9 @@ class CommerceCore:
             trust_tier=self._risk_tier_for(pending),
             approval_threshold_paise=self.policy.human_approval_threshold_paise,
             max_order_paise=self.policy.max_order_value_paise,
+            promotion_redemptions_recent=self._promotion_redemptions_for_customer(
+                pending.customer_id
+            ),
             trace_id=trace_id,
         )
         self._record(
@@ -612,6 +660,10 @@ class CommerceCore:
             },
             reasoning_summary="Evaluated transaction risk before authorization.",
             policy_refs=[f"RISK.{reason}" for reason in assessment.reasons[:5]],
+            resource_type="checkout",
+            resource_id=checkout_id,
+            risk_ref=assessment.decision_id,
+            reason_code=assessment.level.value,
         )
         if assessment.level is RiskLevel.BLOCK:
             self.checkout_service.reject(checkout_id, self.merchant_scope)
@@ -723,20 +775,31 @@ class CommerceCore:
             return None
 
     def _delegation_usage(self, delegation_id: str) -> int:
-        """Completed-use count for frequency limits: ledgered order
-        creations carrying this delegation id (bounded scan). Resolution
-        checks (gates, quotes) do not consume frequency."""
-        try:
-            return sum(
-                1
-                for record in self.ledger.all_events(
-                    limit=500, merchant_id=self.merchant_scope
-                )
-                if record.action == "order.created"
-                and (record.inputs_json or {}).get("delegation_id") == delegation_id
+        """Count every completed use from the durable merchant ledger.
+
+        Resolution checks (gates, quotes) do not consume frequency. Database
+        errors propagate so AuthorizationService can deny when the configured
+        frequency limit cannot be verified.
+        """
+        count = 0
+        cursor = 0
+        page_size = 500
+        while True:
+            records = self.ledger.events_after(
+                cursor, limit=page_size, merchant_id=self.merchant_scope
             )
-        except Exception:  # noqa: BLE001 — usage is advisory
-            return 0
+            for record in records:
+                if (
+                    record.action == "order.created"
+                    and (record.inputs_json or {}).get("delegation_id") == delegation_id
+                ):
+                    count += 1
+            if len(records) < page_size:
+                return count
+            next_cursor = records[-1].sequence
+            if next_cursor <= cursor:
+                raise RuntimeError("Delegation usage scan did not advance")
+            cursor = next_cursor
 
     def _line_categories(self, lines) -> list[str]:
         """Catalog categories for delegation category-scope checks."""
@@ -829,6 +892,8 @@ class CommerceCore:
             output={"outcome": outcome, "reason_code": decision.reason_code},
             reasoning_summary=f"Gateway resolved delegation for {route}: {outcome}.",
             policy_refs=decision.matched_policies,
+            authorization_ref=decision.decision_id,
+            reason_code=decision.reason_code,
         )
         return decision
 
@@ -961,10 +1026,38 @@ class CommerceCore:
         onboarding = self.onboarding_repo.get(self.merchant_scope) or MerchantOnboarding(
             merchant_id=self.merchant_scope
         )
+        previous_stage = onboarding.stage
         for check, passed in results.items():
             if passed:
                 onboarding = onboarding.record_check(check)
+        # §10.1: the stage machine is driven, not decorative. When every
+        # §10.3 check passes, the lifecycle advances (one stage per step) to
+        # READY_FOR_REVIEW. LIVE stays a human decision — sandbox approval
+        # and activation remain explicit operator actions.
+        if (
+            onboarding.is_activation_ready
+            and onboarding.stage.value not in ("READY_FOR_REVIEW", "LIVE")
+        ):
+            advanced = onboarding
+            while advanced.stage.value not in ("READY_FOR_REVIEW", "LIVE"):
+                advanced = advanced.advance()
+            onboarding = advanced
         self.onboarding_repo.save(onboarding)
+        if onboarding.stage is not previous_stage:
+            self._record(
+                trace_id=trace_id,
+                actor=LedgerActor.COMMERCE_CORE,
+                action="onboarding.advanced",
+                inputs={"merchant_id": self.merchant_scope},
+                output={
+                    "from_stage": previous_stage.value,
+                    "to_stage": onboarding.stage.value,
+                },
+                reasoning_summary="Onboarding stage advanced after readiness checks.",
+                resource_type="merchant",
+                resource_id=self.merchant_scope,
+                reason_code=onboarding.stage.value,
+            )
         self._record(
             trace_id=trace_id,
             actor=LedgerActor.COMMERCE_CORE,
@@ -974,6 +1067,7 @@ class CommerceCore:
                 "passed": sorted(c for c, ok in results.items() if ok),
                 "failed": sorted(c for c, ok in results.items() if not ok),
                 "activation_ready": onboarding.is_activation_ready,
+                "stage": onboarding.stage.value,
             },
             reasoning_summary="Ran automated merchant readiness checks before activation.",
         )
@@ -1089,10 +1183,9 @@ class CommerceCore:
         checkout_id: str,
         *,
         trace_id: str,
-        merchant_state: str | None = None,
-        customer_state: str | None = None,
+        customer_state: str,
         method: ShippingMethod = ShippingMethod.STANDARD,
-        pincode: str = "",
+        pincode: str,
     ) -> Checkout:
         """Compute deterministic tax + shipping for a PRICED checkout and
         re-price with them. Free-shipping promotions zero the standard
@@ -1100,6 +1193,18 @@ class CommerceCore:
         checkout = self.checkout_service.get_checkout(checkout_id, self.merchant_scope)
         if checkout.status is not CheckoutStatus.PRICED:
             raise ValueError("checkout must be PRICED before tax and shipping apply")
+        merchant = self.merchant_repo.get(self.merchant_scope)
+        merchant_state = merchant.tax_origin_state if merchant is not None else None
+        if not merchant_state:
+            raise ValueError("merchant owner must configure a tax origin state before checkout")
+        merchant_state = normalize_indian_state_code(
+            merchant_state, label="merchant tax origin"
+        )
+        customer_state = normalize_indian_state_code(
+            customer_state, label="destination state"
+        )
+        if len(pincode) != 6 or not pincode.isascii() or not pincode.isdigit():
+            raise ValueError("destination pincode must contain exactly six digits")
         cart_lines = [
             CartLine(sku=l.sku, quantity=l.quantity, unit_price_paise=l.unit_price_paise)
             for l in checkout.lines
@@ -1363,11 +1468,15 @@ class CommerceCore:
     def decide_exchange(
         self, exchange_id: str, *, approve: bool, trace_id: str
     ) -> object:
-        exchange = (
-            self.return_service.approve_exchange(exchange_id, self.merchant_scope)
-            if approve
-            else self.return_service.reject_exchange(exchange_id, self.merchant_scope)
-        )
+        existing = self.return_service.get_exchange(exchange_id, self.merchant_scope)
+        try:
+            exchange = (
+                self.return_service.approve_exchange(exchange_id, self.merchant_scope)
+                if approve
+                else self.return_service.reject_exchange(exchange_id, self.merchant_scope)
+            )
+        finally:
+            self._refresh_inventory_stock([existing.replacement_sku])
         self._record(
             trace_id=trace_id,
             actor=LedgerActor.HUMAN,
@@ -1380,7 +1489,13 @@ class CommerceCore:
         return exchange
 
     def fulfill_exchange(self, exchange_id: str, *, trace_id: str) -> object:
-        exchange = self.return_service.fulfill_exchange(exchange_id, self.merchant_scope)
+        existing = self.return_service.get_exchange(exchange_id, self.merchant_scope)
+        try:
+            exchange = self.return_service.fulfill_exchange(
+                exchange_id, self.merchant_scope
+            )
+        finally:
+            self._refresh_inventory_stock([existing.replacement_sku])
         self._record(
             trace_id=trace_id,
             actor=LedgerActor.COMMERCE_CORE,
@@ -1391,6 +1506,43 @@ class CommerceCore:
             outcome_effect={"exchange_state": exchange.status.value},
         )
         return exchange
+
+    def acknowledge_inventory_source_exchange(
+        self, exchange_id: str, *, acknowledged_by: str, trace_id: str
+    ) -> list[str]:
+        """Clear committed replacement stock after an owner confirms source sync."""
+        with self._order_lock:
+            exchange = self.return_service.get_exchange(
+                exchange_id, self.merchant_scope
+            )
+            if exchange.status is not ExchangeStatus.FULFILLED:
+                raise ValueError(
+                    "inventory source acknowledgement requires a fulfilled exchange"
+                )
+            try:
+                acknowledged_skus = self.inventory_repo.acknowledge_source_order(
+                    self.merchant_scope, exchange.exchange_id
+                )
+            except InventoryReservationConflict as error:
+                raise ValueError(str(error)) from error
+            if not acknowledged_skus:
+                return []
+            self._refresh_inventory_stock(acknowledged_skus)
+            self._record(
+                trace_id=trace_id,
+                actor=LedgerActor.HUMAN,
+                action="inventory.exchange_source_acknowledged",
+                inputs={
+                    "exchange_id": exchange.exchange_id,
+                    "acknowledged_by": acknowledged_by,
+                },
+                output={"skus": acknowledged_skus},
+                reasoning_summary=(
+                    "Merchant owner confirmed the replacement shipment was applied "
+                    "to the external inventory source."
+                ),
+            )
+            return acknowledged_skus
 
     def request_refund(
         self, order_id: str, amount_paise: int, reason: str, *, trace_id: str, return_id: str | None = None
@@ -1445,8 +1597,15 @@ class CommerceCore:
         idempotency_key: str,
         delegation_id: str | None = None,
         trace_id: str,
+        authenticated_agent_id: str | None = None,
     ) -> Order:
         from sellable.contracts import CheckoutStatus
+
+        if (
+            authenticated_agent_id is not None
+            and intent.buyer_agent_id != authenticated_agent_id
+        ):
+            raise ValueError("AGENT_MISMATCH: intent does not match the authenticated agent")
 
         with self._order_lock:
             checkout = self.checkout_service.get_checkout(checkout_id, self.merchant_scope)
@@ -1459,6 +1618,17 @@ class CommerceCore:
                     raise IdempotencyReuseError(
                         "Idempotency key cannot be reused for a different transaction"
                     )
+                lines = [(line.sku, line.quantity) for line in checkout.lines]
+                if existing.status in {
+                    OrderStatus.AWAITING_CONSENT,
+                    OrderStatus.CONSENTED,
+                    OrderStatus.PAYMENT_PENDING,
+                    OrderStatus.PAYMENT_FAILED,
+                }:
+                    self.inventory_repo.reserve_for_order(
+                        self.merchant_scope, existing.order_id, lines
+                    )
+                    self._refresh_inventory_stock([sku for sku, _ in lines])
                 if checkout.order_id is None:
                     try:
                         self.checkout_service.link_order(
@@ -1499,6 +1669,7 @@ class CommerceCore:
                     merchant_id=self.merchant_scope,
                     amount_paise=checkout.grand_total_paise,
                     categories=self._line_categories(checkout.lines),
+                    agent_id=authenticated_agent_id or intent.buyer_agent_id,
                 )
                 self._record(
                     trace_id=trace_id,
@@ -1515,6 +1686,10 @@ class CommerceCore:
                     },
                     reasoning_summary="Resolved the customer delegation for the checkout order.",
                     policy_refs=auth_decision.matched_policies,
+                    resource_type="order",
+                    resource_id=None,
+                    authorization_ref=auth_decision.decision_id,
+                    reason_code=auth_decision.reason_code,
                 )
                 if auth_decision.outcome is AuthorizationOutcome.DENY:
                     self._record_trust_outcome(
@@ -1547,11 +1722,14 @@ class CommerceCore:
                 idempotency_key=idempotency_key,
                 requires_approval=requires_approval,
             )
-            self._orders[order.order_id] = order
-            self._idempotency_keys[idempotency_key] = order.order_id
+            lines = [(line.sku, line.quantity) for line in checkout.lines]
+            self.inventory_repo.reserve_for_order(
+                self.merchant_scope, order.order_id, lines
+            )
             try:
                 self.order_repo.save(order)
             except IntegrityError:
+                self.inventory_repo.release_order(self.merchant_scope, order.order_id)
                 winner = self.order_repo.for_idempotency_key(
                     self.merchant_scope, idempotency_key
                 )
@@ -1561,9 +1739,25 @@ class CommerceCore:
                     raise IdempotencyReuseError(
                         "Idempotency key cannot be reused for a different transaction"
                     ) from None
+                if winner.status in {
+                    OrderStatus.AWAITING_CONSENT,
+                    OrderStatus.CONSENTED,
+                    OrderStatus.PAYMENT_PENDING,
+                    OrderStatus.PAYMENT_FAILED,
+                }:
+                    self.inventory_repo.reserve_for_order(
+                        self.merchant_scope, winner.order_id, lines
+                    )
+                    self._refresh_inventory_stock([sku for sku, _ in lines])
                 self._orders[winner.order_id] = winner
                 self._idempotency_keys[idempotency_key] = winner.order_id
                 return winner
+            except Exception:
+                self.inventory_repo.release_order(self.merchant_scope, order.order_id)
+                raise
+            self._orders[order.order_id] = order
+            self._idempotency_keys[idempotency_key] = order.order_id
+            self._refresh_inventory_stock([sku for sku, _ in lines])
             pending = self.checkout_service.mark_payment_pending(checkout_id, self.merchant_scope)
             _ = pending
             self.checkout_service.link_order(checkout_id, self.merchant_scope, order.order_id)
@@ -1663,6 +1857,10 @@ class CommerceCore:
             output={"verdict": decision.verdict, "reason_code": decision.reason_code},
             reasoning_summary=decision.reasoning_summary,
             policy_refs=decision.policy_refs,
+            resource_type="cart",
+            resource_id=cart.mandate_id,
+            reason_code=decision.reason_code,
+            agent_id=intent.buyer_agent_id,
         )
         return decision
 
@@ -1686,6 +1884,17 @@ class CommerceCore:
                 # same order rather than 409ing a safe retry.
                 if existing.amount_paise != cart.total_paise:
                     raise IdempotencyReuseError("Idempotency key cannot be reused for a different transaction")
+                if existing.status in {
+                    OrderStatus.AWAITING_CONSENT,
+                    OrderStatus.CONSENTED,
+                    OrderStatus.PAYMENT_PENDING,
+                    OrderStatus.PAYMENT_FAILED,
+                }:
+                    lines = [(item.sku, item.quantity) for item in cart.items]
+                    self.inventory_repo.reserve_for_order(
+                        self.merchant_scope, existing.order_id, lines
+                    )
+                    self._refresh_inventory_stock([sku for sku, _ in lines])
                 return existing
 
             # Delegation check (target §14): additive — orders without a
@@ -1721,6 +1930,10 @@ class CommerceCore:
                         "Resolved the customer delegation before touching commerce state."
                     ),
                     policy_refs=decision.matched_policies,
+                    resource_type="order",
+                    authorization_ref=decision.decision_id,
+                    reason_code=decision.reason_code,
+                    agent_id=intent.buyer_agent_id,
                 )
                 if decision.outcome is AuthorizationOutcome.DENY:
                     self._record_trust_outcome(
@@ -1761,14 +1974,17 @@ class CommerceCore:
                 idempotency_key=idempotency_key,
                 requires_approval=requires_approval,
             )
-            self._orders[order.order_id] = order
-            self._idempotency_keys[idempotency_key] = order.order_id
+            lines = [(item.sku, item.quantity) for item in cart.items]
+            self.inventory_repo.reserve_for_order(
+                self.merchant_scope, order.order_id, lines
+            )
             # Persist to database. The (merchant_id, idempotency_key) unique
             # constraint is the cross-worker backstop: if a concurrent process
             # won the race, resolve against the winner instead of duplicating.
             try:
                 self.order_repo.save(order)
             except IntegrityError:
+                self.inventory_repo.release_order(self.merchant_scope, order.order_id)
                 winner = self.order_repo.for_idempotency_key(
                     self.merchant_scope, idempotency_key
                 )
@@ -1778,9 +1994,25 @@ class CommerceCore:
                     raise IdempotencyReuseError(
                         "Idempotency key cannot be reused for a different transaction"
                     ) from None
+                if winner.status in {
+                    OrderStatus.AWAITING_CONSENT,
+                    OrderStatus.CONSENTED,
+                    OrderStatus.PAYMENT_PENDING,
+                    OrderStatus.PAYMENT_FAILED,
+                }:
+                    self.inventory_repo.reserve_for_order(
+                        self.merchant_scope, winner.order_id, lines
+                    )
+                    self._refresh_inventory_stock([sku for sku, _ in lines])
                 self._orders[winner.order_id] = winner
                 self._idempotency_keys[idempotency_key] = winner.order_id
                 return winner
+            except Exception:
+                self.inventory_repo.release_order(self.merchant_scope, order.order_id)
+                raise
+            self._orders[order.order_id] = order
+            self._idempotency_keys[idempotency_key] = order.order_id
+            self._refresh_inventory_stock([sku for sku, _ in lines])
             self._record(
                 trace_id=trace_id,
                 actor=LedgerActor.COMMERCE_CORE,
@@ -1846,37 +2078,112 @@ class CommerceCore:
         )
         return updated
 
-    def issue_consent(self, order_id: str, *, lifetime_minutes: int = 10) -> Consent:
+    def order_customer_id(self, order_id: str) -> str | None:
+        """Return the persisted customer identity attached to an order.
+
+        Quotes and checkouts are the authoritative transaction parents. A
+        caller-supplied customer ID is only an attribution until the human
+        authenticates as that same principal at the consent boundary.
+        """
         order = self.get_order(order_id)
-        if order.status is not OrderStatus.AWAITING_CONSENT:
-            raise ValueError("Consent can only be issued for an order awaiting consent")
-        if order.requires_approval:
-            raise ValueError("Order requires merchant approval before consent can be issued")
-        active = self.consent_service.active_for_order(order_id)
-        if active is not None:
-            raise ValueError("A consent is already active for this order")
-        consent = self.consent_service.issue(
-            Consent(
-                merchant_id=self.merchant_scope,
-                order_id=order.order_id,
-                amount_paise=order.amount_paise,
-                payee_id=order.merchant_id,
-                purpose="single_transaction",
-                expires_at=utc_now() + timedelta(minutes=lifetime_minutes),
+        checkout = self.checkout_repo.for_order(order.order_id, self.merchant_scope)
+        quote = self.quote_repo.get(order.quote_id, self.merchant_scope)
+        identities = {
+            identity
+            for identity in (
+                getattr(checkout, "customer_id", None),
+                getattr(quote, "customer_id", None),
             )
-        )
-        # Persist consent
-        self.consent_repo.save(consent)
-        self._record(
-            trace_id=order.trace_id,
-            actor=LedgerActor.CONSENT_SERVICE,
-            action="consent.issued",
-            inputs={"order_id": order.order_id, "amount_paise": order.amount_paise},
-            output={"consent_id": consent.consent_id, "expires_at": consent.expires_at.isoformat()},
-            reasoning_summary="Issued single-use consent bound to this order, amount, and merchant.",
-            policy_refs=["POLICY.transaction_bound_consent"],
-        )
-        return consent
+            if identity
+        }
+        if len(identities) > 1:
+            raise ValueError("Order customer identity is inconsistent")
+        return next(iter(identities), None)
+
+    def issue_consent(
+        self,
+        order_id: str,
+        *,
+        approved_by_user_id: str | None = None,
+        lifetime_minutes: int = 10,
+    ) -> Consent:
+        """Issue consent; public HTTP callers must supply the authenticated buyer.
+
+        The public boundary compares the verified Supabase subject with the
+        order's persisted customer ID and passes it here. A missing principal
+        is reserved for trusted in-process sandbox/maintenance workflows; all
+        user-facing consent endpoints reject missing or mismatched principals.
+        Same-principal retries return the existing active consent.
+        """
+        if approved_by_user_id is not None and not approved_by_user_id:
+            raise ValueError("Authenticated buyer approval is required")
+        with self._order_lock:
+            order = self.get_order(order_id)
+            if (
+                approved_by_user_id is not None
+                and self.order_customer_id(order_id) != approved_by_user_id
+            ):
+                raise ValueError("Authenticated buyer identity does not match this order")
+            if order.status is not OrderStatus.AWAITING_CONSENT:
+                raise ValueError("Consent can only be issued for an order awaiting consent")
+            if order.requires_approval:
+                raise ValueError("Order requires merchant approval before consent can be issued")
+
+            active = self.consent_service.active_for_order(order_id)
+            if active is not None:
+                same_buyer_retry = (
+                    approved_by_user_id is not None
+                    and active.order_id == order.order_id
+                    and active.amount_paise == order.amount_paise
+                    and active.payee_id == order.merchant_id
+                    and active.purpose == "single_transaction"
+                    and active.single_use
+                )
+                if same_buyer_retry:
+                    # The authenticated buyer was already matched to this
+                    # persisted order above. Recovery must not depend on the
+                    # audit row: consent persistence can succeed while a
+                    # subsequent ledger write fails.
+                    return active
+                raise ValueError("A consent is already active for this order")
+
+            consent = self.consent_service.issue(
+                Consent(
+                    merchant_id=self.merchant_scope,
+                    order_id=order.order_id,
+                    amount_paise=order.amount_paise,
+                    payee_id=order.merchant_id,
+                    purpose="single_transaction",
+                    expires_at=utc_now() + timedelta(minutes=lifetime_minutes),
+                )
+            )
+            self.consent_repo.save(consent)
+            self._record(
+                trace_id=order.trace_id,
+                actor=(
+                    LedgerActor.HUMAN
+                    if approved_by_user_id is not None
+                    else LedgerActor.CONSENT_SERVICE
+                ),
+                action="consent.issued",
+                inputs={
+                    "order_id": order.order_id,
+                    "amount_paise": order.amount_paise,
+                    "approver_user_id": approved_by_user_id,
+                },
+                output={
+                    "consent_id": consent.consent_id,
+                    "expires_at": consent.expires_at.isoformat(),
+                },
+                reasoning_summary=(
+                    "Authenticated buyer approved this exact order, amount, and merchant."
+                    if approved_by_user_id is not None
+                    else "Trusted in-process sandbox workflow issued consent for this order."
+                ),
+                policy_refs=["POLICY.transaction_bound_consent"],
+                customer_id=approved_by_user_id,
+            )
+            return consent
 
     def consume_consent(self, consent_id: str, *, order_id: str) -> Order:
         # The order lock makes consume + transition atomic against concurrent
@@ -1888,6 +2195,7 @@ class CommerceCore:
         # atomic DB transition (UPDATE ... WHERE status=ISSUED RETURNING).
         with self._order_lock:
             order = self.get_order(order_id)
+            self._require_inventory_reservation(order_id)
             # Validate the transition BEFORE burning the single-use consent:
             # a failed transition must leave the consent ISSUED so the order
             # stays recoverable instead of bricking.
@@ -1979,6 +2287,7 @@ class CommerceCore:
         return order
 
     def mark_payment_pending(self, order_id: str, *, provider_ref: str | None = None) -> Order:
+        self._require_inventory_reservation(order_id)
         return self._transition_order(
             order_id,
             OrderStatus.PAYMENT_PENDING,
@@ -2001,6 +2310,9 @@ class CommerceCore:
             explanation="A signature-verified provider event confirmed that payment was captured.",
             provider_ref=provider_ref,
         )
+        # Reconcile on every delivery, including duplicate paid webhooks after a
+        # crash between the order transition and inventory settlement.
+        self.inventory_repo.commit_order(self.merchant_scope, order_id)
         if before is not OrderStatus.PAID:
             self._publish_outbox(
                 event_type="order.paid",
@@ -2188,13 +2500,128 @@ class CommerceCore:
             )
         return updated
 
-    def mark_aborted(self, order_id: str, *, reason: str) -> Order:
-        return self._transition_order(
+    def _require_inventory_reservation(self, order_id: str) -> None:
+        statuses = self.inventory_repo.status_for_order(self.merchant_scope, order_id)
+        if not statuses or any(status != "RESERVED" for status in statuses.values()):
+            raise ValueError(
+                "order inventory must be reserved before consent or payment"
+            )
+
+    def _refresh_inventory_stock(self, skus: Sequence[str] | None = None) -> None:
+        target_skus = set(skus or (product.sku for product in self.catalog.all()))
+        for sku in target_skus:
+            available = self.inventory_repo.available_stock(self.merchant_scope, sku)
+            if available is not None:
+                try:
+                    self.catalog.set_available_stock(sku, available)
+                except ValueError:
+                    # A source sync may have removed the item from this cache.
+                    logger.debug("Inventory cache refresh skipped for unknown SKU %s", sku)
+
+    def acknowledge_inventory_source_order(
+        self, order_id: str, *, acknowledged_by: str
+    ) -> list[str]:
+        """Release committed offsets after a merchant owner confirms source sync."""
+        with self._order_lock:
+            order = self.get_order(order_id)
+            if order.status not in {OrderStatus.PAID, OrderStatus.FULFILLED}:
+                raise ValueError(
+                    "inventory source acknowledgement requires a paid or fulfilled order"
+                )
+            try:
+                acknowledged_skus = self.inventory_repo.acknowledge_source_order(
+                    self.merchant_scope, order_id
+                )
+            except InventoryReservationConflict as error:
+                raise ValueError(str(error)) from error
+            if not acknowledged_skus:
+                return []
+            self._refresh_inventory_stock(acknowledged_skus)
+            self._record(
+                trace_id=order.trace_id,
+                actor=LedgerActor.HUMAN,
+                action="inventory.source_acknowledged",
+                inputs={
+                    "order_id": order_id,
+                    "acknowledged_by": acknowledged_by,
+                    "skus": acknowledged_skus,
+                },
+                output={"status": "ACKNOWLEDGED"},
+                reasoning_summary=(
+                    "A merchant owner confirmed the catalog source has applied this order."
+                ),
+            )
+            return acknowledged_skus
+
+    def expire_stale_unpaid_orders(
+        self,
+        *,
+        expire_payment_order: Callable[[str, CommerceCore], bool] | None = None,
+    ) -> int:
+        """Abort unpaid orders 15 minutes after creation, after cancel confirmation.
+
+        Consent-stage orders have no payment link. Payment-pending/failed orders
+        stay reserved unless the provider confirms the link is cancelled, expired,
+        or absent. An uncertain provider result leaves the hold in place for retry.
+        """
+        cutoff = utc_now() - timedelta(minutes=15)
+        expired = 0
+        for order_id in self.order_repo.stale_unpaid_ids(self.merchant_scope, cutoff):
+            try:
+                order = self.get_order(order_id)
+                needs_provider_confirmation = order.status in {
+                    OrderStatus.PAYMENT_PENDING,
+                    OrderStatus.PAYMENT_FAILED,
+                }
+                if needs_provider_confirmation:
+                    # The payment service serializes link cancellation and
+                    # the ABORTED transition against retries and payment
+                    # settlement. It returns true only after both are complete.
+                    if expire_payment_order is None:
+                        continue
+                    if not expire_payment_order(order_id, self):
+                        continue
+                if not needs_provider_confirmation:
+                    self.mark_aborted(
+                        order_id,
+                        reason="Unpaid order exceeded the 15-minute stock hold window.",
+                    )
+                expired += 1
+            except Exception:  # noqa: BLE001 — one bad row must not stop the sweep
+                logger.exception("Could not expire stale unpaid order %s", order_id)
+        self.inventory_repo.reconcile_aborted_orders(self.merchant_scope)
+        self.inventory_repo.release_orphaned_reservations(
+            self.merchant_scope, before=utc_now() - timedelta(minutes=5)
+        )
+        self._refresh_inventory_stock()
+        return expired
+
+    def mark_aborted(
+        self,
+        order_id: str,
+        *,
+        reason: str,
+        provider_link_cancelled: bool = False,
+    ) -> Order:
+        current = self.get_order(order_id)
+        if current.status in {OrderStatus.PAYMENT_PENDING, OrderStatus.PAYMENT_FAILED}:
+            if not provider_link_cancelled:
+                raise ValueError(
+                    "provider link cancellation must be confirmed before releasing stock"
+                )
+        aborted = self._transition_order(
             order_id,
             OrderStatus.ABORTED,
             action="order.aborted",
             explanation=f"The order was aborted safely: {reason}",
         )
+        # Release is idempotent and happens after the state transition so failed
+        # persistence never makes reserved inventory available prematurely.
+        released_skus = self.inventory_repo.release_order(
+            self.merchant_scope, order_id
+        )
+        self._refresh_inventory_stock(released_skus)
+        return aborted
 
     def _transition_order(
         self,
@@ -2205,24 +2632,29 @@ class CommerceCore:
         explanation: str,
         provider_ref: str | None = None,
     ) -> Order:
-        order = self.get_order(order_id)
-        if order.status is target:
-            return order  # idempotent: duplicate webhook/delivery must not crash
-        updated_order = order.model_copy(update={"status": transition(order.status, target)})
-        self._orders[order_id] = updated_order
-        # Persist updated order
-        self.order_repo.save(updated_order)
-        self._record(
-            trace_id=order.trace_id,
-            actor=LedgerActor.COMMERCE_CORE,
-            action=action,
-            inputs={"order_id": order_id, "previous_status": order.status},
-            output={"status": updated_order.status},
-            reasoning_summary=explanation,
-            provider_ref=provider_ref,
-            outcome_effect={"order_state": updated_order.status},
-        )
-        return updated_order
+        # Serialize state transitions with consent consumption and order creation.
+        # The first release remains single-replica; this also closes thread races
+        # between a paid webhook and an abort/release in that process.
+        with self._order_lock:
+            order = self.get_order(order_id)
+            if order.status is target:
+                return order  # idempotent: duplicate webhook/delivery must not crash
+            updated_order = order.model_copy(
+                update={"status": transition(order.status, target)}
+            )
+            self._orders[order_id] = updated_order
+            self.order_repo.save(updated_order)
+            self._record(
+                trace_id=order.trace_id,
+                actor=LedgerActor.COMMERCE_CORE,
+                action=action,
+                inputs={"order_id": order_id, "previous_status": order.status},
+                output={"status": updated_order.status},
+                reasoning_summary=explanation,
+                provider_ref=provider_ref,
+                outcome_effect={"order_state": updated_order.status},
+            )
+            return updated_order
 
     def _publish_outbox(
         self,
@@ -2290,6 +2722,14 @@ class CommerceCore:
         policy_refs: list[str] | None = None,
         outcome_effect: dict[str, object] | None = None,
         provider_ref: str | None = None,
+        customer_id: str | None = None,
+        agent_id: str | None = None,
+        agent_version: str | None = None,
+        resource_type: str | None = None,
+        resource_id: str | None = None,
+        risk_ref: str | None = None,
+        authorization_ref: str | None = None,
+        reason_code: str | None = None,
     ) -> None:
         self.ledger.append(
             LedgerEvent(
@@ -2303,6 +2743,14 @@ class CommerceCore:
                 policy_refs=policy_refs or [],
                 outcome_effect=outcome_effect,
                 provider_ref=provider_ref,
+                customer_id=customer_id,
+                agent_id=agent_id,
+                agent_version=agent_version,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                risk_ref=risk_ref,
+                authorization_ref=authorization_ref,
+                reason_code=reason_code,
             )
         )
 

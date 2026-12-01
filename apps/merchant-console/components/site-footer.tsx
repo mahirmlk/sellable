@@ -28,7 +28,7 @@ const footerColumns: FooterColumn[] = [
       { label: "Machine Catalog", href: "https://api.sellable.shop/catalog.ai.json", external: true, hint: "GET /catalog.ai.json" },
       { label: "Health", href: "https://api.sellable.shop/health", external: true, hint: "GET /health — liveness probe" },
       { label: "API Reference", href: "https://github.com/mahirmlk/sellable/blob/main/docs/API.md", external: true, hint: "Full API docs" },
-      { label: "Architecture", href: "https://github.com/mahirmlk/sellable/blob/main/ARCHITECTURE.md", external: true, hint: "System design" },
+      { label: "Architecture", href: "https://github.com/mahirmlk/sellable/blob/main/architecture.md", external: true, hint: "System design" },
     ],
   },
   {

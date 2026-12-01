@@ -57,6 +57,38 @@ def buyer_intent(budget_ceiling_paise: int = 600_000) -> IntentMandate:
     )
 
 
+def test_order_rejects_intent_agent_spoofing_for_signed_caller(
+    commerce_core: CommerceCore,
+) -> None:
+    from sellable.auth import AgentApiKey, get_agent_api_key_signed
+    from sellable.main import get_scoped_commerce_signed
+
+    app.dependency_overrides[get_agent_api_key_signed] = lambda: AgentApiKey(
+        key_id="hmac:presenting",
+        merchant_id=commerce_core.merchant_scope,
+        buyer_agent_id="presenting_agent",
+        auth_method="hmac",
+    )
+    app.dependency_overrides[get_scoped_commerce_signed] = lambda: commerce_core
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/commerce/orders",
+                json={
+                    "checkout_id": "checkout_unused",
+                    "intent": buyer_intent().model_dump(mode="json"),
+                    "idempotency_key": "idem_intent_agent_spoof",
+                },
+            )
+        assert response.status_code == 403
+        assert "authenticated agent" in response.json()["detail"]
+        assert commerce_core.order_repo.for_idempotency_key(
+            commerce_core.merchant_scope, "idem_intent_agent_spoof"
+        ) is None
+    finally:
+        app.dependency_overrides.clear()
+
+
 def test_hmac_signed_request_is_authenticated_and_replay_is_rejected(
     commerce_core: CommerceCore,
     monkeypatch: pytest.MonkeyPatch,
@@ -106,6 +138,7 @@ def test_hmac_signed_request_is_authenticated_and_replay_is_rejected(
                 timestamp=timestamp,
                 nonce=nonce,
                 secret=secret,
+                bearer_key=AGENT_KEY,
                 body=body,
             )
             headers = {
@@ -114,6 +147,7 @@ def test_hmac_signed_request_is_authenticated_and_replay_is_rejected(
                 "X-Timestamp": timestamp,
                 "X-Nonce": nonce,
                 "X-Signature": signature,
+                "X-Signature-Version": "v2",
                 "Content-Type": "application/json",
             }
             first = client.post("/agent/catalog.search", content=body, headers=headers)
@@ -144,13 +178,20 @@ def test_hmac_signed_request_is_authenticated_and_replay_is_rejected(
 def test_agent_order_and_consent_flow(
     commerce_core: CommerceCore,
 ) -> None:
-    from sellable.main import get_agent_gateway, get_commerce
+    from sellable.main import (
+        get_agent_gateway,
+        get_commerce,
+        get_scoped_commerce,
+        get_scoped_commerce_signed,
+    )
     from sellable.gateway import AgentGateway
     from sellable.agents.seller import SellerAgent
 
     gateway = AgentGateway(commerce_core, SellerAgent(commerce_core))
     app.dependency_overrides[get_agent_gateway] = lambda: gateway
     app.dependency_overrides[get_commerce] = lambda: commerce_core
+    app.dependency_overrides[get_scoped_commerce] = lambda: commerce_core
+    app.dependency_overrides[get_scoped_commerce_signed] = lambda: commerce_core
     intent = buyer_intent()
     try:
         with TestClient(app) as client:
@@ -184,8 +225,10 @@ def test_agent_order_and_consent_flow(
             assert duplicate.json()["replayed"] is True
 
             consent = client.post("/agent/consents.request", json={"order_id": order_id}, headers=H)
-            assert consent.status_code == 200
-            assert consent.json()["single_use"] is True
+            assert consent.status_code == 202
+            assert consent.json()["status"] == "awaiting_human_authorization"
+            assert "consent_id" not in consent.json()
+            assert commerce_core.consent_service.active_for_order(order_id) is None
 
             status = client.post("/agent/orders.status", json={"order_id": order_id}, headers=H)
             assert status.status_code == 200
@@ -250,6 +293,7 @@ def test_refund_requires_paid_order(commerce_core: CommerceCore, monkeypatch: py
 class _FakePaymentLinks:
     def __init__(self) -> None:
         self.calls = 0
+        self.cancelled: list[str] = []
 
     def create(self, data: dict[str, object]) -> dict[str, object]:
         self.calls += 1
@@ -263,6 +307,10 @@ class _FakePaymentLinks:
             # payment.captured/failed webhooks reference it via order_id.
             "order_id": f"order_test_{self.calls}",
         }
+
+    def cancel(self, link_id: str) -> dict[str, object]:
+        self.cancelled.append(link_id)
+        return {"id": link_id, "status": "cancelled"}
 
 
 class _FakeUtility:
@@ -356,6 +404,7 @@ def test_bounded_retry_is_idempotent_and_aborts_after_limit(commerce_core: Comme
     with pytest.raises(ValueError, match="Retry limit"):
         payments.retry_payment(order_id=order.order_id)
     assert commerce_core.get_order(order.order_id).status is OrderStatus.ABORTED
+    assert len(client.payment_link.cancelled) == 1
 
     actions = [e.action for e in commerce_core.ledger.for_trace(order.trace_id)]
     assert "retry.started" in actions
@@ -458,3 +507,4 @@ def test_webhook_amount_mismatch_does_not_settle(commerce_core: CommerceCore) ->
     assert commerce_core.get_order(order.order_id).status is OrderStatus.PAYMENT_PENDING
     actions = [e.action for e in commerce_core.ledger.for_trace(order.trace_id)]
     assert "webhook.amount_mismatch" in actions
+

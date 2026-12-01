@@ -33,6 +33,7 @@ from fastapi import Header, HTTPException
 
 from sellable.auth import _DEMO_KEY_HASH, _sha256
 from sellable.config import settings
+from sellable.database_safety import is_local_database_url
 
 _DEMO_MERCHANT_ID = "mrc_demo_store"
 
@@ -228,7 +229,10 @@ def _resolve_merchant(auth_user_id: str) -> tuple[str, str, str | None]:
                 name, _ = _merchant_record(record.merchant_id)
                 return record.merchant_id, record.role, name
     except Exception as db_err:
-        logger.warning("Direct database check for merchant_users failed: %s", db_err)
+        logger.warning(
+            "Direct database check for merchant_users failed (%s)",
+            type(db_err).__name__,
+        )
 
     # Step 2: Fallback to PostgREST HTTP query with service-role key
     if settings.supabase_url and settings.supabase_service_role_key:
@@ -251,7 +255,10 @@ def _resolve_merchant(auth_user_id: str) -> tuple[str, str, str | None]:
                     name, _ = _merchant_record(merchant_id)
                     return merchant_id, str(rows[0].get("role", "operator")), name
         except Exception as http_err:
-            logger.warning("PostgREST merchant resolution failed: %s", http_err)
+            logger.warning(
+                "PostgREST merchant resolution failed (%s)",
+                type(http_err).__name__,
+            )
 
     raise HTTPException(
         status_code=403,
@@ -269,13 +276,7 @@ def _is_local_database(url: str | None) -> bool:
     development backend pointed at production Postgres would let the
     well-known demo key write the demo merchant's rows in production data.
     """
-    lowered = (url or "").lower()
-    if lowered.startswith("sqlite"):
-        return True
-    return any(
-        marker in lowered
-        for marker in ("@localhost", "@127.0.0.1", "@::1", "localhost:", "127.0.0.1:")
-    )
+    return is_local_database_url(url)
 
 
 def _reject_remote_demo() -> None:

@@ -1,4 +1,4 @@
--- Phase 2a persistent carts (SELLABLE_ARCHITECTURE.md §18.2, §38).
+-- Phase 2a persistent carts (architecture.md §18.2, §38).
 --
 -- New tables (created by SQLAlchemy Base.metadata.create_all; this file
 -- sets the Supabase posture to match all earlier migrations):

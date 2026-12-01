@@ -26,6 +26,33 @@ from sellable.payments.razorpay import (
 logger = logging.getLogger("sellable.payments")
 
 
+_PAYMENT_FAILURE_CODES = frozenset(
+    {
+        "authentication_required",
+        "card_declined",
+        "do_not_honor",
+        "expired_card",
+        "incorrect_cvc",
+        "insufficient_funds",
+        "payment_cancelled",
+        "processing_error",
+    }
+)
+
+
+def _failure_reason_code(event_name: str, *provider_codes: object) -> str:
+    """Return a safe, stable category; never expose provider error prose."""
+    if event_name in ("payment_link.cancelled", "checkout.session.async_payment_failed"):
+        return "payment_cancelled"
+    for value in provider_codes:
+        if not isinstance(value, str):
+            continue
+        normalized = value.strip().lower().replace("-", "_").replace(" ", "_")
+        if normalized in _PAYMENT_FAILURE_CODES:
+            return normalized
+    return "payment_failed"
+
+
 class UnknownProviderOrderError(ValueError):
     pass
 
@@ -61,6 +88,17 @@ class PaymentService:
 
         self.commerce = commerce
         self.rail = rail
+        # §46.2: the provider is behind a circuit breaker so a down provider
+        # fails fast instead of every caller paying the network timeout.
+        from sellable.resilience import CircuitBreaker
+
+        self.provider_breaker = CircuitBreaker(
+            name=f"payment:{getattr(rail, 'provider_name', 'provider')}",
+            failure_threshold=5,
+            cooldown_seconds=30.0,
+        )
+        # Webhook settlement serialization (single-process invariant).
+        self._settlement_lock = threading.Lock()
         self._core_resolver = core_resolver
         # Guards start_payment / retry_payment check-and-set so concurrent
         # calls cannot mint two live provider links for one order.
@@ -156,9 +194,16 @@ class PaymentService:
                 if order.provider_link_id in self._local_order_by_link_id:
                     self._local_order_by_link_id[order.provider_link_id] = order_id
                 return self._rebuild_attempt(order)
-            consented_order = core.consume_consent(consent_id, order_id=order_id)
-            pending_order = core.mark_payment_pending(order_id)
             self._core_by_order_id[order_id] = core
+            if order.status is OrderStatus.PAYMENT_PENDING:
+                # Consent was already consumed before the prior provider call.
+                # Reconcile by the stable order reference, then create only if
+                # the provider confirms that no matching link exists.
+                return self._create_provider_attempt(
+                    order_id, order.trace_id, core, reconcile_first=True
+                )
+            core.consume_consent(consent_id, order_id=order_id)
+            pending_order = core.mark_payment_pending(order_id)
             return self._create_provider_attempt(order_id, pending_order.trace_id, core)
 
     def cancel_provider_link(
@@ -173,7 +218,9 @@ class PaymentService:
         order = core.get_order(order_id)
         if not order.provider_link_id:
             return False
-        self.rail.cancel_payment_link(order.provider_link_id)
+        self.provider_breaker.call(
+            self.rail.cancel_payment_link, order.provider_link_id
+        )
         self._record(
             core=core,
             trace_id=order.trace_id,
@@ -185,6 +232,90 @@ class PaymentService:
         )
         return True
 
+    def cancel_provider_link_for_expiry(
+        self, order_id: str, *, commerce: CommerceCore | None = None
+    ) -> bool:
+        """Cancel/reconcile the provider link and abort a stale order atomically.
+
+        The service lock serializes expiry against payment creation and retries;
+        the core order lock serializes it against webhook settlement. Stock is
+        released only after a confirmed terminal/absent link and an ABORTED
+        order transition.
+        """
+        core = commerce or self._core_for(order_id)
+        with self._lock, core._order_lock:
+            order = core.get_order(order_id)
+            if order.status not in {
+                OrderStatus.PAYMENT_PENDING,
+                OrderStatus.PAYMENT_FAILED,
+            }:
+                return False
+
+            finder = getattr(self.rail, "find_payment_link", None)
+            provider_link = (
+                self.provider_breaker.call(finder, order, include_terminal=True)
+                if callable(finder)
+                else None
+            )
+            if provider_link is None:
+                if order.provider_link_id:
+                    # The provider's reference search can miss an existing link.
+                    # A locally recorded ID is stronger evidence: cancel it
+                    # directly and require the adapter's terminal-state check.
+                    provider_link_id = order.provider_link_id
+                    self.provider_breaker.call(
+                        self.rail.cancel_payment_link, provider_link_id
+                    )
+                    status = "cancelled"
+                elif not callable(finder):
+                    # Without a lookup or recorded ID, absence cannot be proved.
+                    return False
+                else:
+                    provider_link_id = None
+                    status = "absent"
+            else:
+                if (
+                    order.provider_link_id
+                    and order.provider_link_id != provider_link.provider_link_id
+                ):
+                    return False
+                provider_link_id = provider_link.provider_link_id
+                status = str(provider_link.status).lower()
+                if status in {"paid", "partially_paid"}:
+                    # Let the verified payment webhook reconcile the order.
+                    return False
+                if status not in {"cancelled", "expired"}:
+                    self.provider_breaker.call(
+                        self.rail.cancel_payment_link, provider_link_id
+                    )
+                    # RazorpayAdapter returns only after checking matching ID
+                    # and a terminal provider status.
+                    status = "cancelled"
+
+            if provider_link_id:
+                self._record(
+                    core=core,
+                    trace_id=order.trace_id,
+                    action="payment.link_cancelled",
+                    inputs={"order_id": order_id},
+                    output={
+                        "provider_link_id": provider_link_id,
+                        "provider_status": status,
+                    },
+                    provider_ref=provider_link_id,
+                    explanation=(
+                        "Confirmed the provider payment link cannot be paid before "
+                        "releasing the order's inventory reservation."
+                    ),
+                )
+
+            core.mark_aborted(
+                order_id,
+                reason="Unpaid order exceeded the 15-minute stock hold window.",
+                provider_link_cancelled=True,
+            )
+            return True
+
     def retry_payment(self, *, order_id: str, commerce: CommerceCore | None = None) -> PaymentAttempt:
         """Perform at most one bounded, idempotent retry after a verified failure."""
         core = commerce or self._core_for(order_id)
@@ -195,12 +326,32 @@ class PaymentService:
                 f"Retry requires a PAYMENT_FAILED order; current status is {order.status}"
             )
         with self._lock:
+            # Expiry may have cancelled the link and aborted this order while
+            # the retry request waited for the serialization lock.
+            order = core.get_order(order_id)
+            if order.status is not OrderStatus.PAYMENT_FAILED:
+                raise ValueError(
+                    f"Retry requires a PAYMENT_FAILED order; current status is {order.status}"
+                )
             # Restart-proof budget: count `retry.started` ledger events for
             # this trace instead of trusting process memory. Checked under the
             # lock so concurrent retries cannot both pass.
             retries = core.ledger.count_actions(order.trace_id, "retry.started")
             if retries >= self.MAX_RETRIES:
-                core.mark_aborted(order_id, reason="Retry limit reached")
+                # The previous Payment Link may still accept payment even after
+                # a failed attempt. Never release stock until Razorpay confirms
+                # the link cancellation.
+                cancelled = self.cancel_provider_link(order_id, commerce=core)
+                if not cancelled:
+                    raise ValueError(
+                        "Retry limit reached, but the provider link could not be confirmed "
+                        "cancelled; inventory remains reserved for reconciliation"
+                    )
+                core.mark_aborted(
+                    order_id,
+                    reason="Retry limit reached",
+                    provider_link_cancelled=True,
+                )
                 self._record(
                     core=core,
                     trace_id=order.trace_id,
@@ -230,44 +381,110 @@ class PaymentService:
             try:
                 return self._create_provider_attempt(order_id, pending_order.trace_id, core)
             except RazorpayRequestError as error:
-                core.mark_payment_failed(order_id, reason=str(error))
+                if not error.retryable:
+                    core.mark_payment_failed(order_id, reason=str(error))
                 self._record(
                     core=core,
                     trace_id=order.trace_id,
-                    action="retry.failed",
+                    action=(
+                        "retry.reconciliation_required"
+                        if error.retryable
+                        else "retry.failed"
+                    ),
                     inputs={"order_id": order_id, "attempt": retries + 1},
-                    output={"retryable": error.retryable},
-                    explanation="The bounded retry also failed; no duplicate settlement was created.",
+                    output={
+                        "retryable": error.retryable,
+                        "order_status": (
+                            "PAYMENT_PENDING" if error.retryable else "PAYMENT_FAILED"
+                        ),
+                    },
+                    explanation=(
+                        "The provider outcome is uncertain. The order remains pending "
+                        "so the next start can reconcile the existing link."
+                        if error.retryable
+                        else "The bounded retry failed; no duplicate settlement was created."
+                    ),
                 )
                 raise
 
-    def _create_provider_attempt(self, order_id: str, trace_id: str, core: CommerceCore) -> PaymentAttempt:
+    def _find_provider_link(self, order: Order) -> Any | None:
+        finder = getattr(self.rail, "find_payment_link", None)
+        if not callable(finder):
+            return None
+        return self.provider_breaker.call(finder, order)
+
+    def _create_provider_attempt(
+        self,
+        order_id: str,
+        trace_id: str,
+        core: CommerceCore,
+        *,
+        reconcile_first: bool = False,
+    ) -> PaymentAttempt:
         pending_order = core.get_order(order_id)
+        recovered = False
         try:
-            # Human checkout uses a hosted Razorpay Payment Link (spec §10):
-            # the browser receives only a public short_url — no keys, no SDK,
-            # and the provider never confirms through the frontend.
-            provider_link = self.rail.create_payment_link(pending_order)
+            provider_link = (
+                self._find_provider_link(pending_order) if reconcile_first else None
+            )
+            recovered = provider_link is not None
+            if provider_link is None:
+                try:
+                    provider_link = self.provider_breaker.call(
+                        self.rail.create_payment_link, pending_order
+                    )
+                except RazorpayRequestError as create_error:
+                    # A timeout or duplicate-reference response can happen
+                    # after the provider committed the link. Query the stable
+                    # reference before treating the payment attempt as failed.
+                    try:
+                        provider_link = self._find_provider_link(pending_order)
+                    except RazorpayRequestError as lookup_error:
+                        raise RazorpayRequestError(
+                            "Payment-link creation outcome is uncertain; retry to reconcile it",
+                            retryable=True,
+                        ) from lookup_error
+                    if provider_link is None:
+                        raise create_error
+                    recovered = True
+
             if (
                 provider_link.amount_paise != pending_order.amount_paise
-                or provider_link.currency != "INR"
+                or provider_link.currency.upper() != "INR"
             ):
                 raise RazorpayRequestError(
                     "Razorpay response does not match the local order amount or currency"
                 )
         except RazorpayRequestError as error:
-            core.mark_payment_failed(order_id, reason=str(error))
-            self._record(
-                core=core,
-                trace_id=trace_id,
-                action="payment.failure_classified",
-                inputs={"order_id": order_id},
-                output={"retryable": error.retryable},
-                explanation=(
-                    "The provider request failed. A single bounded retry is available "
-                    "when the failure is retryable; otherwise the transaction aborts."
-                ),
-            )
+            if error.retryable:
+                # Do not move an ambiguous remote create into PAYMENT_FAILED:
+                # the link may be live and payable. A repeat start re-runs the
+                # provider lookup without consuming consent again.
+                self._record(
+                    core=core,
+                    trace_id=trace_id,
+                    action="payment.reconciliation_required",
+                    inputs={"order_id": order_id},
+                    output={"retryable": True, "order_status": "PAYMENT_PENDING"},
+                    explanation=(
+                        "The provider outcome could not be confirmed. The order "
+                        "stays pending so a repeat start can reconcile its stable "
+                        "provider reference before creating another link."
+                    ),
+                )
+            else:
+                core.mark_payment_failed(order_id, reason=str(error))
+                self._record(
+                    core=core,
+                    trace_id=trace_id,
+                    action="payment.failure_classified",
+                    inputs={"order_id": order_id},
+                    output={"retryable": False},
+                    explanation=(
+                        "The provider rejected the payment request. A single "
+                        "bounded retry is available after a verified failure."
+                    ),
+                )
             raise
 
         attempt = PaymentAttempt(
@@ -278,12 +495,8 @@ class PaymentService:
         )
         self._attempt_by_order_id[order_id] = attempt
         self._local_order_by_link_id[provider_link.provider_link_id] = order_id
-        # Razorpay creates an internal order for every payment link; mapping
-        # it lets payment.captured webhooks (which reference payment.order_id)
-        # resolve even when only the captured event arrives.
         if provider_link.provider_order_id:
             self._local_order_by_provider_order_id[provider_link.provider_order_id] = order_id
-        # Persisted references: webhook settlement must survive restarts.
         core.attach_provider_refs(
             order_id,
             link_id=provider_link.provider_link_id,
@@ -295,9 +508,18 @@ class PaymentService:
             trace_id=trace_id,
             action="payment.attempted",
             inputs={"order_id": order_id, "amount_paise": pending_order.amount_paise},
-            output={"provider_link_id": provider_link.provider_link_id, "payment_url": provider_link.short_url},
+            output={
+                "provider_link_id": provider_link.provider_link_id,
+                "payment_url": provider_link.short_url,
+                "recovered": recovered,
+            },
             provider_ref=provider_link.provider_link_id,
-            explanation="Created a Razorpay test-mode Payment Link after policy approval and consent.",
+            explanation=(
+                "Recovered the existing Razorpay test-mode Payment Link by its "
+                "unique order reference."
+                if recovered
+                else "Created a Razorpay test-mode Payment Link after policy approval and consent."
+            ),
         )
         return attempt
 
@@ -318,7 +540,19 @@ class PaymentService:
         ``extra_flags`` marks synthetic provenance (e.g. ``["simulated"]``) on
         the resulting ledger events so demo money is never narrated as
         verified provider money.
+
+        Settlement is serialized per process: the delivery claim is PK-atomic
+        across processes (Postgres), but concurrent in-process deliveries of
+        the same event must not interleave claim-check-then-settle windows.
+        The single-worker deployment invariant makes the process lock the
+        whole story.
         """
+        with self._settlement_lock:
+            return self._handle_webhook_locked(body, signature, extra_flags)
+
+    def _handle_webhook_locked(
+        self, body: bytes, signature: str | None, extra_flags: list[str] | None = None
+    ) -> PaymentAttempt:
         self.rail.verify_webhook(body, signature)
         try:
             payload = json.loads(body)
@@ -363,9 +597,17 @@ class PaymentService:
         # a later corrected event for the same payment, while identical
         # redeliveries still collapse to one ledger row.
         amount_token = payment.get("amount")
+        raw_currency = (
+            payment["currency"]
+            if "currency" in payment
+            else link_entity.get("currency")
+        )
+        currency_token = json.dumps(
+            raw_currency, sort_keys=True, separators=(",", ":")
+        )
         delivery_key = (
             f"{event_name}:{provider_payment_id or link_id or local_order_id}"
-            f":{amount_token}"
+            f":{amount_token}:{currency_token}"
         )
         if not core.ledger.claim_delivery(delivery_key):
             # Duplicate delivery: answer from authoritative DB state, not from
@@ -393,12 +635,13 @@ class PaymentService:
             else ""
         )
 
+        failure_reason_code: str | None = None
         if event_name in ("payment.captured", "payment_link.paid"):
-            try:
-                raw_amount = payment.get("amount")
-                captured_amount = None if raw_amount is None else int(raw_amount)
-            except (TypeError, ValueError):
-                captured_amount = None
+            raw_amount = payment.get("amount")
+            # Razorpay amounts are integer currency subunits. Never truncate a
+            # fractional value or coerce a string/bool into a valid capture
+            # amount: that could settle the wrong amount against the order.
+            captured_amount = raw_amount if type(raw_amount) is int else None
             if (
                 provider_payment_id is None
                 or captured_amount is None
@@ -417,6 +660,35 @@ class PaymentService:
                     explanation=(
                         "The captured amount does not match the local order amount (or is "
                         "missing); the order was not settled." + provenance_note
+                    ),
+                    flags=flags,
+                )
+                return attempt
+            provider_currency = (
+                payment["currency"]
+                if "currency" in payment
+                else link_entity.get("currency")
+            )
+            if (
+                not isinstance(provider_currency, str)
+                or provider_currency.upper() != "INR"
+            ):
+                # §45 payment invariants: currency must be explicit and match.
+                # The platform settles INR only; missing or foreign-currency
+                # captures never settle.
+                self._record(
+                    core=core,
+                    trace_id=local_order.trace_id,
+                    action="webhook.currency_mismatch",
+                    inputs={"event": event_name, "provider_payment_id": provider_payment_id},
+                    output={
+                        "provider_currency": str(provider_currency),
+                        "expected_currency": "INR",
+                    },
+                    provider_ref=provider_payment_id,
+                    explanation=(
+                        "The captured currency does not match the platform "
+                        "currency; the order was not settled." + provenance_note
                     ),
                     flags=flags,
                 )
@@ -487,6 +759,11 @@ class PaymentService:
                 + provenance_note
             )
         else:  # payment.failed / payment_link.cancelled
+            failure_reason_code = _failure_reason_code(
+                event_name,
+                payment.get("error_code"),
+                payment.get("error_reason"),
+            )
             reason = (
                 str(payment.get("error_description") or "")
                 or (
@@ -541,7 +818,11 @@ class PaymentService:
             trace_id=local_order.trace_id,
             action="webhook.reconciled",
             inputs={"event": event_name, "provider_order_id": attempt.provider_order_id},
-            output={"order_id": local_order_id, "status": updated_attempt.status},
+            output={
+                "order_id": local_order_id,
+                "status": updated_attempt.status,
+                **({"failure_reason": failure_reason_code} if failure_reason_code else {}),
+            },
             provider_ref=provider_payment_id,
             explanation=explanation,
             flags=flags,
@@ -632,14 +913,16 @@ class PaymentService:
         if attempt is None:
             attempt = self._rebuild_attempt(local_order)
 
-        try:
-            raw_amount = entity.get("amount_received", entity.get("amount"))
-            event_amount = None if raw_amount is None else int(raw_amount)
-        except (TypeError, ValueError):
-            event_amount = None
+        # A succeeded PaymentIntent must report the amount actually captured.
+        # Do not fall back to the requested amount or coerce untrusted JSON
+        # values (bools, floats, and strings) into paise.
+        raw_amount = entity.get("amount_received")
+        event_amount = raw_amount if type(raw_amount) is int else None
+        raw_currency = entity.get("currency")
         delivery_key = (
             f"stripe:{event_type}:{provider_payment_id or local_order.order_id}"
-            f":{event_amount}"
+            f":{json.dumps(raw_amount, sort_keys=True, separators=(',', ':'))}"
+            f":{json.dumps(raw_currency, sort_keys=True, separators=(',', ':'))}"
         )
         if not core.ledger.claim_delivery(delivery_key):
             if local_order.status is OrderStatus.PAID:
@@ -658,6 +941,7 @@ class PaymentService:
                 self._attempt_by_order_id[local_order.order_id] = attempt
             return attempt
 
+        failure_reason_code: str | None = None
         if event_type == "payment_intent.succeeded":
             if (
                 provider_payment_id is None
@@ -670,13 +954,37 @@ class PaymentService:
                     action="webhook.amount_mismatch",
                     inputs={"event": event_type, "provider_payment_id": provider_payment_id},
                     output={
-                        "provider_amount_paise": entity.get("amount_received", entity.get("amount")),
+                        "provider_amount_paise": raw_amount,
                         "order_amount_paise": local_order.amount_paise,
                     },
                     provider_ref=provider_payment_id,
                     explanation=(
                         "The Stripe captured amount does not match the local order "
                         "amount (or is missing); the order was not settled."
+                    ),
+                    actor=LedgerActor.STRIPE,
+                )
+                return attempt
+            event_currency = raw_currency
+            if (
+                not isinstance(event_currency, str)
+                or event_currency.upper() != "INR"
+            ):
+                # §45 payment invariants: currency must match (Stripe reports
+                # it lowercase); a foreign-currency intent never settles.
+                self._record(
+                    core=core,
+                    trace_id=local_order.trace_id,
+                    action="webhook.currency_mismatch",
+                    inputs={"event": event_type, "provider_payment_id": provider_payment_id},
+                    output={
+                        "provider_currency": str(event_currency),
+                        "expected_currency": "INR",
+                    },
+                    provider_ref=provider_payment_id,
+                    explanation=(
+                        "The Stripe captured currency does not match the platform "
+                        "currency; the order was not settled."
                     ),
                     actor=LedgerActor.STRIPE,
                 )
@@ -739,8 +1047,14 @@ class PaymentService:
             )
             explanation = "Verified Stripe payment webhook and settled the local order."
         else:  # payment_intent.payment_failed
+            last_error = entity.get("last_payment_error") or {}
+            failure_reason_code = _failure_reason_code(
+                event_type,
+                last_error.get("decline_code"),
+                last_error.get("code"),
+            )
             reason = (
-                str((entity.get("last_payment_error") or {}).get("message") or "")
+                str(last_error.get("message") or "")
                 or "Stripe reported a failed payment"
             )
             if local_order.status is OrderStatus.PAYMENT_FAILED:
@@ -786,7 +1100,11 @@ class PaymentService:
             trace_id=local_order.trace_id,
             action="webhook.reconciled",
             inputs={"event": event_type, "provider_order_id": attempt.provider_order_id},
-            output={"order_id": local_order.order_id, "status": updated_attempt.status},
+            output={
+                "order_id": local_order.order_id,
+                "status": updated_attempt.status,
+                **({"failure_reason": failure_reason_code} if failure_reason_code else {}),
+            },
             provider_ref=provider_payment_id,
             explanation=explanation,
             actor=LedgerActor.STRIPE,

@@ -15,6 +15,7 @@ from sellable.contracts import IntentMandate, utc_now
 from sellable.core import CommerceCore
 from sellable.ledger.database import Base
 from sellable.ledger.service import LedgerRepository
+from sellable.repositories import MerchantRepository
 
 
 AGENT_KEY = "sellable_demo_key_001"
@@ -29,17 +30,29 @@ def commerce_core() -> CommerceCore:
         poolclass=StaticPool,
     )
     Base.metadata.create_all(engine)
-    return CommerceCore.from_seed(LedgerRepository(engine), engine=engine)
+    core = CommerceCore.from_seed(LedgerRepository(engine), engine=engine)
+    merchants = MerchantRepository(engine=engine)
+    merchants.create(core.merchant_scope, "Test merchant")
+    merchants.set_tax_origin_state(core.merchant_scope, "KA")
+    return core
 
 
 def _client(commerce_core: CommerceCore) -> TestClient:
     from sellable.agents.seller import SellerAgent
     from sellable.gateway import AgentGateway
-    from sellable.main import app, get_agent_gateway, get_commerce
+    from sellable.main import (
+        app,
+        get_agent_gateway,
+        get_commerce,
+        get_scoped_commerce,
+        get_scoped_commerce_signed,
+    )
 
     gateway = AgentGateway(commerce_core, SellerAgent(commerce_core))
     app.dependency_overrides[get_agent_gateway] = lambda: gateway
     app.dependency_overrides[get_commerce] = lambda: commerce_core
+    app.dependency_overrides[get_scoped_commerce] = lambda: commerce_core
+    app.dependency_overrides[get_scoped_commerce_signed] = lambda: commerce_core
     return TestClient(app)
 
 
@@ -141,7 +154,9 @@ def test_canonical_commerce_flow(commerce_core: CommerceCore) -> None:
         assert promo.status_code == 200, promo.text
 
         checkout = client.post(
-            "/commerce/checkout", json={"cart_id": cart_id}, headers=H
+            "/commerce/checkout",
+            json={"cart_id": cart_id, "quote_id": quote_id},
+            headers=H,
         )
         assert checkout.status_code == 200, checkout.text
         checkout_id = checkout.json()["checkout_id"]
@@ -150,7 +165,6 @@ def test_canonical_commerce_flow(commerce_core: CommerceCore) -> None:
             "/commerce/checkout/authorize",
             json={
                 "checkout_id": checkout_id,
-                "merchant_state": "KA",
                 "customer_state": "KA",
                 "shipping_method": "standard",
                 "pincode": "560001",
@@ -159,7 +173,7 @@ def test_canonical_commerce_flow(commerce_core: CommerceCore) -> None:
         )
         assert authorized.status_code == 200, authorized.text
         assert authorized.json()["status"] == "AUTHORIZED"
-        assert authorized.json()["grand_total_paise"] == 69_900 + 12_582 + 4_900
+        assert authorized.json()["grand_total_paise"] == 65_000 + 11_700 + 4_900
 
         order = client.post(
             "/commerce/orders",
@@ -171,11 +185,29 @@ def test_canonical_commerce_flow(commerce_core: CommerceCore) -> None:
             headers=H,
         )
         assert order.status_code == 200, order.text
+        assert order.json()["amount_paise"] == 65_000 + 11_700 + 4_900
         order_id = order.json()["order_id"]
 
         fetched = client.get(f"/commerce/orders/{order_id}", headers=H)
         assert fetched.status_code == 200
         assert fetched.json()["status"] == "AWAITING_CONSENT"
+
+        requested_consent = client.post(
+            "/agent/consents.request",
+            json={"order_id": order_id},
+            headers=H,
+        )
+        assert requested_consent.status_code == 202, requested_consent.text
+        assert requested_consent.json()["status"] == "awaiting_human_authorization"
+        assert "consent_id" not in requested_consent.json()
+        assert commerce_core.get_order(order_id).status.value == "AWAITING_CONSENT"
+        assert commerce_core.consent_service.active_for_order(order_id) is None
+        # Identical request retries are idempotent in the audit trail.
+        client.post("/agent/consents.request", json={"order_id": order_id}, headers=H)
+        events = commerce_core.ledger.for_trace(
+            commerce_core.get_order(order_id).trace_id
+        )
+        assert sum(event.action == "consent.requested" for event in events) == 1
     finally:
         app.dependency_overrides.clear()
 
@@ -242,33 +274,108 @@ def test_delegation_deny_at_canonical_layer(
 # --- Post-purchase + identity over HTTP ---------------------------------------------------------------
 
 
-def test_returns_refunds_cases_identity_http(commerce_core: CommerceCore) -> None:
+def test_identity_link_requires_signed_agent_key_in_production(
+    commerce_core: CommerceCore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    from fastapi.testclient import TestClient
+
+    from sellable.config import Settings
+    from sellable.main import app, get_scoped_commerce_signed
+    import sellable.auth as auth_module
+
+    app.dependency_overrides[get_scoped_commerce_signed] = lambda: commerce_core
+    monkeypatch.setattr(
+        auth_module,
+        "settings",
+        Settings(
+            environment="production",
+            agent_api_key_hashes=(hashlib.sha256(AGENT_KEY.encode()).hexdigest(),),
+        ),
+    )
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/commerce/identity/link",
+                json={"customer_id": "cust_signed_test"},
+                headers=H,
+            )
+        assert response.status_code == 401, response.text
+        assert "HMAC-signed" in response.text
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_returns_refunds_cases_identity_http(
+    commerce_core: CommerceCore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from sellable.main import app
+    from sellable.merchant_auth import AuthenticatedUser, get_authenticated_user
+    import sellable.main as main_module
 
     core = commerce_core
     client = _client(core)
+    monkeypatch.setattr(main_module.registry, "get", lambda _merchant_id: core)
+    app.dependency_overrides[get_authenticated_user] = lambda: AuthenticatedUser(
+        auth_user_id="cust_http"
+    )
     try:
         link = client.post(
             "/commerce/identity/link",
-            json={"customer_id": "cust_http", "agent_id": "agent_ext_9"},
+            json={"customer_id": "cust_http"},
             headers=H,
         )
         assert link.status_code == 200, link.text
         link_id = link.json()["link_id"]
-        code = link.json()["link_code"]
+        assert "link_code" not in link.json()
+        assert link.json()["status"] == "PENDING"
+        spoofed_agent_link = client.post(
+            "/commerce/identity/link",
+            json={
+                "customer_id": "other_customer",
+                "agent_id": f"{link.json()['agent_id']}-spoof",
+            },
+            headers=H,
+        )
+        assert spoofed_agent_link.status_code == 403, spoofed_agent_link.text
 
         me_before = client.get(
             "/commerce/identity/me", params={"link_id": link_id}, headers=H
         )
         assert me_before.status_code == 404
 
-        approved = client.post(
+        # Agent credentials cannot approve links, even when claiming merchant approval.
+        agent_approval = client.post(
             "/commerce/identity/link/approve",
-            json={"link_id": link_id, "link_code": code},
+            json={"link_id": link_id, "merchant_approved": True},
             headers=H,
+        )
+        assert agent_approval.status_code == 403, agent_approval.text
+
+        app.dependency_overrides[get_authenticated_user] = lambda: AuthenticatedUser(
+            auth_user_id="different_customer"
+        )
+        wrong_customer = client.post(
+            f"/buyer/identity/links/{link_id}/approve",
+            params={"merchant_id": core.merchant_scope},
+        )
+        assert wrong_customer.status_code == 404, wrong_customer.text
+
+        app.dependency_overrides[get_authenticated_user] = lambda: AuthenticatedUser(
+            auth_user_id="cust_http"
+        )
+        approved = client.post(
+            f"/buyer/identity/links/{link_id}/approve",
+            params={"merchant_id": core.merchant_scope},
         )
         assert approved.status_code == 200, approved.text
         assert approved.json()["status"] == "LINKED"
+        retry = client.post(
+            f"/buyer/identity/links/{link_id}/approve",
+            params={"merchant_id": core.merchant_scope},
+        )
+        assert retry.status_code == 200, retry.text
+        assert retry.json()["status"] == "LINKED"
 
         me = client.get(
             "/commerce/identity/me", params={"link_id": link_id}, headers=H
@@ -317,6 +424,54 @@ def test_mcp_bridge(commerce_core: CommerceCore) -> None:
         app.dependency_overrides.clear()
 
 
+@pytest.mark.parametrize("bad_amount", [True, 1.5, "65000"])
+@pytest.mark.parametrize(
+    ("path", "body", "field"),
+    [
+        ("/commerce/quotes/negotiate", {"quote_id": "quo_unknown", "proposed_total_paise": None}, "proposed_total_paise"),
+        ("/commerce/refunds/requests", {"order_id": "ord_unknown", "amount_paise": None, "reason": "test"}, "amount_paise"),
+    ],
+)
+def test_rest_money_fields_reject_coerced_integers(
+    commerce_core: CommerceCore, path: str, body: dict, field: str, bad_amount
+) -> None:
+    from sellable.main import app
+
+    client = _client(commerce_core)
+    try:
+        body = dict(body)
+        body[field] = bad_amount
+        response = client.post(path, json=body, headers=H)
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"]["reason_code"] == "INVALID_INTEGER"
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("refund_request", {"order_id": "ord_unknown", "amount_paise": True, "reason": "test"}),
+        ("quote_negotiate", {"quote_id": "quo_unknown", "proposed_total_paise": 1.5}),
+        ("cart_mutate", {"cart_id": "crt_unknown", "op": "add", "sku": "sku_unknown", "quantity": 1, "expected_version": 2.5}),
+    ],
+)
+def test_mcp_money_and_inventory_fields_reject_coerced_integers(
+    commerce_core: CommerceCore, tool: str, arguments: dict
+) -> None:
+    from sellable.main import app
+
+    client = _client(commerce_core)
+    try:
+        response = client.post(
+            "/mcp/call", json={"tool": tool, "arguments": arguments}, headers=H
+        )
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"]["reason_code"] == "INVALID_INTEGER"
+    finally:
+        app.dependency_overrides.clear()
+
+
 def test_a2a_bridge(commerce_core: CommerceCore) -> None:
     from sellable.main import app
 
@@ -355,6 +510,170 @@ def test_a2a_bridge(commerce_core: CommerceCore) -> None:
             "/a2a/tasks", json={"actor": "ghost", "input": {}}, headers=H
         )
         assert unknown.status_code == 404
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_public_agent_discovery_can_select_merchant(commerce_core, monkeypatch):
+    from sellable import main as main_module
+    from sellable.main import app
+
+    class TenantCore:
+        merchant_scope = "mrc_tenant_scope"
+
+    seen = []
+
+    class PublicGateway:
+        def __init__(self, merchant_id):
+            self.merchant_id = merchant_id
+
+        def discovery_manifest(self):
+            return {"merchant_id": self.merchant_id}
+
+    def gateway_for_core(core):
+        seen.append(core.merchant_scope)
+        return PublicGateway(core.merchant_scope)
+
+    monkeypatch.setattr(main_module, "_discovery_core", lambda merchant: TenantCore())
+    monkeypatch.setattr(main_module, "_agent_gateway_for_core", gateway_for_core)
+    client = _client(commerce_core)
+    try:
+        response = client.get("/.well-known/agents.json?merchant=mrc_tenant_scope")
+        assert response.status_code == 200, response.text
+        assert response.json()["merchant_id"] == "mrc_tenant_scope"
+        assert seen == ["mrc_tenant_scope"]
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_legacy_agent_catalog_uses_authenticated_merchant_key(commerce_core, monkeypatch):
+    from sellable import main as main_module
+    from sellable.auth import AgentApiKey, get_agent_api_key
+    from sellable.main import app
+
+    class TenantCore:
+        merchant_scope = "mrc_tenant_scope"
+
+        def __getattr__(self, name):
+            return getattr(commerce_core, name)
+
+    tenant_core = TenantCore()
+    seen = []
+
+    def core_for_merchant(merchant_id):
+        seen.append(merchant_id)
+        return tenant_core
+
+    monkeypatch.setattr(main_module.registry, "get", core_for_merchant)
+    app.dependency_overrides[get_agent_api_key] = lambda: AgentApiKey(
+        key_id="key_tenant",
+        merchant_id="mrc_tenant_scope",
+        buyer_agent_id="buyer_tenant",
+        auth_method="api_key",
+    )
+    client = _client(commerce_core)
+    try:
+        response = client.post(
+            "/agent/catalog.get",
+            json={"sku": "AUDIO-CASE-01"},
+            headers=H,
+        )
+        assert response.status_code == 200, response.text
+        assert seen and set(seen) == {"mrc_tenant_scope"}
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_payment_start_and_retry_use_authenticated_merchant_core(commerce_core):
+    from sellable.auth import AgentApiKey, get_agent_api_key_signed
+    from sellable.contracts import PaymentAttempt
+    from sellable.main import (
+        app,
+        get_payment_service,
+        get_scoped_commerce_signed,
+    )
+
+    class TenantCore:
+        merchant_scope = "mrc_payment_tenant"
+
+    tenant_core = TenantCore()
+    seen = []
+
+    class PaymentServiceSpy:
+        def start_payment(self, *, order_id, consent_id, commerce=None):
+            seen.append(("start", commerce.merchant_scope))
+            return PaymentAttempt(
+                order_id=order_id,
+                provider_order_id="plink_tenant_start",
+                idempotency_key="idem_tenant_payment_start",
+            )
+
+        def retry_payment(self, *, order_id, commerce=None):
+            seen.append(("retry", commerce.merchant_scope))
+            return PaymentAttempt(
+                order_id=order_id,
+                provider_order_id="plink_tenant_retry",
+                idempotency_key="idem_tenant_payment_retry",
+            )
+
+    client = _client(commerce_core)
+    app.dependency_overrides[get_agent_api_key_signed] = lambda: AgentApiKey(
+        key_id="tenant_key",
+        merchant_id=tenant_core.merchant_scope,
+        buyer_agent_id="buyer_tenant",
+        auth_method="signed",
+    )
+    app.dependency_overrides[get_scoped_commerce_signed] = lambda: tenant_core
+    app.dependency_overrides[get_payment_service] = lambda: PaymentServiceSpy()
+    try:
+        started = client.post(
+            "/orders/ord_tenant_01/payment",
+            json={"consent_id": "consent_tenant_01"},
+            headers=H,
+        )
+        assert started.status_code == 200, started.text
+
+        retried = client.post(
+            "/orders/ord_tenant_01/payment/retry",
+            headers=H,
+        )
+        assert retried.status_code == 200, retried.text
+        assert seen == [
+            ("start", "mrc_payment_tenant"),
+            ("retry", "mrc_payment_tenant"),
+        ]
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_a2a_task_uses_authenticated_merchant_core(commerce_core, monkeypatch):
+    from sellable.main import app, get_scoped_commerce_signed
+    from sellable.protocols import a2a
+
+    class TenantCore:
+        merchant_scope = "mrc_tenant_scope"
+
+        def __getattr__(self, name):
+            return getattr(commerce_core, name)
+
+    captured = {}
+
+    def handle_task(seller_agent, _service_agent, _ctx, *, actor, input):
+        captured["merchant_id"] = seller_agent.commerce.merchant_scope
+        return {"actor": actor, "merchant_id": captured["merchant_id"]}
+
+    monkeypatch.setattr(a2a, "handle_task", handle_task)
+    client = _client(commerce_core)
+    app.dependency_overrides[get_scoped_commerce_signed] = lambda: TenantCore()
+    try:
+        response = client.post(
+            "/a2a/tasks",
+            json={"actor": "seller", "input": {}},
+            headers=H,
+        )
+        assert response.status_code == 200, response.text
+        assert captured["merchant_id"] == "mrc_tenant_scope"
+        assert response.json()["merchant_id"] == "mrc_tenant_scope"
     finally:
         app.dependency_overrides.clear()
 

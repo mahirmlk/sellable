@@ -109,7 +109,7 @@ The platform separates into five planes. Agents talk at the top; money moves at 
 
 ![Merchant Console Dashboard](docs/images/05-merchant-console-dashboard.png)
 
-The authoritative reference is [SELLABLE_ARCHITECTURE.md](SELLABLE_ARCHITECTURE.md).
+The authoritative architecture reference is [architecture.md](architecture.md).
 
 ---
 
@@ -130,7 +130,8 @@ cd sellable
 # Backend
 python -m venv .venv
 source .venv/bin/activate  # or .venv\Scripts\activate on Windows
-pip install -e ".[dev]"
+python -m pip install --require-hashes -r requirements/runtime.txt -r requirements/dev.txt
+python -m pip install --no-deps --no-build-isolation -e .
 
 # Frontend
 cd apps/merchant-console
@@ -236,7 +237,7 @@ The full reference with request shapes lives in [docs/API.md](docs/API.md). The 
 | `/commerce/quotes/negotiate` | POST | Propose within floor/round bounds |
 | `/commerce/promotions/evaluate` | POST | Eligibility + stacking over cart/checkout |
 | `/commerce/checkout` | POST | Lock cart → checkout session |
-| `/commerce/checkout/authorize` | POST | Validate → price → risk → authorize |
+| `/commerce/checkout/authorize` | POST | Require buyer destination; server prices tax + shipping → risk → authorize |
 | `/commerce/orders` | POST | Order from an authorized checkout (idempotent) |
 | `/commerce/orders/{id}` | GET | Authoritative order state |
 | `/commerce/shipping/quote` | POST | Serviceable options for a pincode |
@@ -274,6 +275,7 @@ capabilities) and `X-Delegation-Id` (bounded customer delegation);
 | Endpoint | Method | Description |
 |---|---|---|
 | `/console/store` | GET | The authenticated merchant's own store record |
+| `/console/store/tax-origin` | PUT | Owner-only merchant GST origin state configuration |
 | `/console/onboarding` | POST | Create the verified user's own merchant store |
 | `/console/onboarding/readiness` | GET | Activation checklist for the store |
 | `/console/agent-keys` | GET/POST | List agent API keys / issue a new one (plaintext shown once) |
@@ -351,9 +353,10 @@ mock fallbacks in production:
   an authenticated user to another store. Every console endpoint is scoped
   to the resolved merchant; foreign order ids are 404s.
 - **Shopping agents** -- API key + HMAC request signing. Agent calls authenticate
-  with `X-Agent-Key` or an HMAC-SHA256 signature over
-  `timestamp.nonce.agent_id.method.path` with `X-Timestamp`, `X-Nonce`, and
-  `X-Signature` headers, including server-side replay protection. Two key
+  with `X-Agent-Key` in development/test or HMAC v2 in deployed environments.
+  V2 signs a length-prefixed request envelope bound to the bearer-key hash and
+  authorization context; legacy dotted signatures are development/test only.
+  Nonces are claimed persistently for replay protection. Two key
   sources are supported: merchant-issued keys (created in the console under
   Storefront → Agent API Keys; only a SHA-256 hash is stored, scoped to the
   issuing merchant) and platform-configured hashes
@@ -460,9 +463,7 @@ python -m pytest
 
 | Document | Description |
 |---|---|
-| [SELLABLE_ARCHITECTURE.md](SELLABLE_ARCHITECTURE.md) | Target platform architecture (authoritative) |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | Retired buildathon slice (pointer + mapping) |
-| [ARCHITECTURE_GUIDE.md](docs/ARCHITECTURE_GUIDE.md) | Architecture deep-dive for developers |
+| [architecture.md](architecture.md) | Canonical architecture reference, release boundary, and implementation roadmap |
 | [AGENT_INTEGRATION.md](docs/AGENT_INTEGRATION.md) | External agent integration (auth, delegation, protocols) |
 | [CONNECTORS.md](docs/CONNECTORS.md) | Connectors, carriers, and payment providers |
 | [API.md](docs/API.md) | Full API reference with examples |

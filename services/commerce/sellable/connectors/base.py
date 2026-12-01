@@ -83,8 +83,29 @@ class BaseConnector:
                     return record[key]
             return default
 
-        price = int(mapped("price_paise", "price", default=0))
+        def integer_value(value: object, field_name: str, *, minimum: int) -> int:
+            if type(value) is not int or value < minimum:
+                raise ConnectorError(
+                    f"source {field_name} must be an integer of at least {minimum}"
+                )
+            return value
+
+        price = integer_value(
+            mapped("price_paise", "price", default=0),
+            "price_paise",
+            minimum=1,
+        )
         floor = mapped("floor_paise", "floor", default=None)
+        floor_paise = (
+            integer_value(floor, "floor_paise", minimum=1)
+            if floor is not None
+            else max(price * 80 // 100, 1)
+        )
+        stock = integer_value(
+            mapped("stock", "inventory", "quantity", default=0),
+            "stock",
+            minimum=0,
+        )
         title = str(mapped("title", "name", default="Untitled"))
         description = str(mapped("description", "body", default="") or title)
         return Product(

@@ -1,11 +1,11 @@
 """Customer identity linking (target §12, UCP identity-linking).
 
-Public or agent-authenticated access is never identical to
-user-authenticated access: linking is an explicit two-step handshake.
-Create a PENDING link (the one-time code is shown once); approve with the
-code (customer proof via the agent channel) or merchant approval; after
-that the customer counts as AUTHENTICATED for support and delegation
-flows. Full OAuth 2.0 issuance arrives with Phase 6 platform auth.
+Agent-authenticated access is never identical to user-authenticated access.
+An agent may create a PENDING link, but the public approval endpoint requires
+a verified customer session matching the link's customer ID. The low-level
+code helper remains for trusted in-process integrations; HTTP agents never
+receive an approval code and cannot assert merchant approval. After a valid
+customer approval, the link can support authenticated customer flows.
 """
 
 from __future__ import annotations
@@ -13,6 +13,8 @@ from __future__ import annotations
 import hashlib
 import secrets
 from datetime import datetime, timedelta
+
+from enum import StrEnum
 
 from sellable.contracts import (
     IdentityLink,
@@ -38,6 +40,17 @@ class IdentityNotFoundError(IdentityError, LookupError):
 
 def _hash_code(link_code: str) -> str:
     return hashlib.sha256(link_code.encode("utf-8")).hexdigest()
+
+
+class IdentityLevel(StrEnum):
+    """Customer identity levels (§12.1). Higher-trust data is never revealed
+    just because an agent claims to know the customer: the level is derived
+    from platform evidence, not from assertions."""
+
+    ANONYMOUS = "anonymous"
+    KNOWN_CUSTOMER = "known_customer"
+    AUTHENTICATED_CUSTOMER = "authenticated_customer"
+    IDENTITY_LINKED_CUSTOMER = "identity_linked_customer"
 
 
 class IdentityLinkService:
@@ -76,11 +89,13 @@ class IdentityLinkService:
         link_id: str,
         merchant_id: str,
         *,
-        link_code: str | None = None,
-        merchant_approved: bool = False,
+        link_code: str,
     ) -> IdentityLink:
-        """Approve a PENDING link: either the customer proof (link code via
-        the agent channel) or explicit merchant approval."""
+        """Approve using a proof code supplied through a trusted channel.
+
+        Public HTTP routes do not expose this method: buyer approval uses a
+        verified auth subject and the agent API never receives the code.
+        """
         link = self._links.get(link_id, merchant_id)
         if link is None:
             raise IdentityNotFoundError(f"Unknown identity link: {link_id}")
@@ -91,14 +106,18 @@ class IdentityLinkService:
                 link.model_copy(update={"status": IdentityLinkStatus.EXPIRED})
             )
             raise IdentityError("link code has expired")
-        if merchant_approved:
-            approved = True
-        elif link_code is not None:
-            approved = secrets.compare_digest(_hash_code(link_code), link.link_code_hash)
-        else:
-            approved = False
-        if not approved:
-            raise IdentityError("link approval requires the link code or merchant approval")
+        if not secrets.compare_digest(_hash_code(link_code), link.link_code_hash):
+            raise IdentityError("link approval code is invalid")
+        return self._approve(link)
+
+    def _approve(self, link: IdentityLink) -> IdentityLink:
+        if link.status is not IdentityLinkStatus.PENDING:
+            raise IdentityError(f"link is {link.status.value}")
+        if utc_now() >= link.expires_at:
+            self._links.save(
+                link.model_copy(update={"status": IdentityLinkStatus.EXPIRED})
+            )
+            raise IdentityError("link code has expired")
         linked = link.model_copy(
             update={
                 "status": IdentityLinkStatus.LINKED,
@@ -107,6 +126,21 @@ class IdentityLinkService:
         )
         self._links.save(linked)
         return linked
+
+    def approve_for_customer(
+        self, link_id: str, merchant_id: str, *, customer_id: str
+    ) -> IdentityLink:
+        """Approve only when the verified customer owns the pending link.
+
+        A retry after a successful approval returns the existing linked row,
+        while unknown and foreign customer/link pairs remain indistinguishable.
+        """
+        link = self._links.get(link_id, merchant_id)
+        if link is None or link.customer_id != customer_id:
+            raise IdentityNotFoundError(f"Unknown identity link: {link_id}")
+        if link.status is IdentityLinkStatus.LINKED:
+            return link
+        return self._approve(link)
 
     def revoke(self, link_id: str, merchant_id: str) -> IdentityLink:
         link = self._links.get(link_id, merchant_id)
@@ -140,3 +174,45 @@ class IdentityLinkService:
         # Sweeps run through linked_for_customer per customer; without a
         # customers table there is no merchant-wide scan yet (Phase 6).
         return 0
+
+    def resolve_identity_level(
+        self,
+        merchant_id: str,
+        customer_id: str,
+        *,
+        identity_repo=None,
+        delegation_repo=None,
+    ) -> IdentityLevel:
+        """Derive the §12.1 identity level from platform evidence.
+
+        - identity_linked_customer: a fresh LINKED link exists (expired
+          links are excluded by the repository).
+        - authenticated_customer: an ACTIVE delegation grants this
+          customer's authority to an agent.
+        - known_customer: any prior identity-link attempt (any status) —
+          the customer has engaged the linking flow before.
+        - anonymous: no evidence at all.
+        """
+        if not customer_id:
+            return IdentityLevel.ANONYMOUS
+        if identity_repo is not None:
+            linked = identity_repo.linked_for_customer(merchant_id, customer_id)
+            if linked:
+                return IdentityLevel.IDENTITY_LINKED_CUSTOMER
+            if hasattr(identity_repo, "any_for_customer") and identity_repo.any_for_customer(
+                merchant_id, customer_id
+            ):
+                known = True
+            else:
+                known = False
+        else:
+            known = False
+        if delegation_repo is not None:
+            grants = delegation_repo.history_for_principal(merchant_id, customer_id)
+            if any(
+                grant.is_usable() for grant in grants
+            ):
+                return IdentityLevel.AUTHENTICATED_CUSTOMER
+        if known:
+            return IdentityLevel.KNOWN_CUSTOMER
+        return IdentityLevel.ANONYMOUS

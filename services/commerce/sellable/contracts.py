@@ -7,7 +7,7 @@ from enum import StrEnum
 from typing import Annotated, Any
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 
 def utc_now() -> datetime:
@@ -18,8 +18,8 @@ def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid4().hex}"
 
 
-Paise = Annotated[int, Field(ge=0, description="Integer paise; never a float.")]
-PositivePaise = Annotated[int, Field(gt=0, description="Positive integer paise.")]
+Paise = Annotated[StrictInt, Field(ge=0, description="Integer paise; never a float.")]
+PositivePaise = Annotated[StrictInt, Field(gt=0, description="Positive integer paise.")]
 
 
 class StrictModel(BaseModel):
@@ -539,11 +539,11 @@ class TaxBreakdown(StrictModel):
 
     @model_validator(mode="after")
     def totals_match_lines(self) -> "TaxBreakdown":
-        if self.cgst_total_paise != sum(l.cgst_amount_paise for l in self.lines):
+        if self.cgst_total_paise != sum(line.cgst_amount_paise for line in self.lines):
             raise ValueError("cgst total must match lines")
-        if self.sgst_total_paise != sum(l.sgst_amount_paise for l in self.lines):
+        if self.sgst_total_paise != sum(line.sgst_amount_paise for line in self.lines):
             raise ValueError("sgst total must match lines")
-        if self.igst_total_paise != sum(l.igst_amount_paise for l in self.lines):
+        if self.igst_total_paise != sum(line.igst_amount_paise for line in self.lines):
             raise ValueError("igst total must match lines")
         if self.tax_total_paise != (
             self.cgst_total_paise + self.sgst_total_paise + self.igst_total_paise
@@ -1015,7 +1015,7 @@ class OrderCreateRequest(StrictModel):
         default=None, max_length=128, pattern=r"^trc_[0-9a-f]{32}$"
     )
     requested_sku: str | None = Field(default=None, max_length=64)
-    buyer_offer_paise: int | None = Field(default=None, gt=0)
+    buyer_offer_paise: PositivePaise | None = None
     # Checkout must re-evaluate the SAME negotiated quote the seller returned:
     # without quantity the order path silently requotes at quantity 1 / list
     # price and the persisted order diverges from the displayed cart.
@@ -1072,7 +1072,7 @@ class ChatMessage(StrictModel):
 class CheckoutSessionUpsert(StrictModel):
     session_id: str | None = Field(default=None, max_length=64)
     buyer_ref: str = Field(default="human_chat", min_length=1, max_length=128)
-    budget_paise: int | None = Field(default=None, ge=0)
+    budget_paise: Paise | None = None
     message: str | None = Field(default=None, max_length=2000)
     trace_id: str | None = Field(
         default=None, max_length=128, pattern=r"^trc_[0-9a-f]{32}$"
@@ -1149,7 +1149,7 @@ class RefundCreateRequest(StrictModel):
     order_id: str = Field(min_length=1, max_length=128)
     reason: str = Field(default="merchant_initiated", min_length=1, max_length=500)
     # Partial refunds keep the order PAID; a full refund settles it REFUNDED.
-    amount_paise: int | None = Field(default=None, gt=0)
+    amount_paise: PositivePaise | None = None
     # Client-supplied idempotency; when absent the server derives a
     # deterministic key per (order, amount) so retries never double-refund.
     idempotency_key: str | None = Field(default=None, min_length=16, max_length=256)
@@ -1190,7 +1190,7 @@ class BuyerMission(StrictModel):
     # which made the A2A negotiation loop structurally impossible.
     requested_sku: str | None = Field(default=None, max_length=64)
     quantity: int = Field(default=1, ge=1, le=100)
-    buyer_offer_paise: int | None = Field(default=None, gt=0)
+    buyer_offer_paise: PositivePaise | None = None
 
 
 class Order(StrictModel):
@@ -1236,6 +1236,17 @@ class LedgerEvent(StrictModel):
     outcome_effect: dict[str, Any] | None = None
     provider_ref: str | None = Field(default=None, max_length=256)
     flags: list[str] = Field(default_factory=list)
+    # §28.2 attribution: who acted, on what resource, under which risk and
+    # authorization evidence, and why (reason code). Optional so historical
+    # call sites stay valid.
+    customer_id: str | None = Field(default=None, max_length=128)
+    agent_id: str | None = Field(default=None, max_length=128)
+    agent_version: str | None = Field(default=None, max_length=64)
+    resource_type: str | None = Field(default=None, max_length=64)
+    resource_id: str | None = Field(default=None, max_length=128)
+    risk_ref: str | None = Field(default=None, max_length=128)
+    authorization_ref: str | None = Field(default=None, max_length=128)
+    reason_code: str | None = Field(default=None, max_length=96)
 
 
 class ConsoleTransactionItem(StrictModel):
@@ -1263,6 +1274,9 @@ class ConsoleTransactionItem(StrictModel):
     payment_order_id: str | None = None
     payment_id: str | None = None
     payment_url: str | None = None
+    # Safe, stable provider failure category; raw provider error text stays
+    # in the audit explanation and is not exposed as an API field.
+    failure_reason: str | None = None
 
 
 class ConsoleTransactionDetail(ConsoleTransactionItem):

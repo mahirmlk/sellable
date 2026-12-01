@@ -13,9 +13,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Backend hardening: demo-key sessions refused against remote databases (console + agent gateway); `GET /console/policy` reports first-run `is_default`; `X-Trace-Id` on every response and captured into console `ApiError.traceId` for support reference
 - Payments: Stripe webhooks settled through the orchestrated boundary (idempotent claims, amount match, strict transitions, `stripe`-actor ledger rows; 400/404/409 mapping); canonical REST + UCP + MCP sandbox purchase proven end to end (consent → payment → verified webhook → PAID, idempotent retries, correlated audit)
 - Live readiness + protocols: `payment_health` from validated credentials, readiness `evidence` (provider, credential validity, last verified webhook) + `live_blockers`; UCP discovery pins `ucp_version` + spec reference (no cert claims); ACP scaffold (`protocols/acp.py`, `GET /acp/status`, `POST /acp/checkout/sessions`) disabled by default via `SELLABLE_ACP_ENABLED`
-- Docs: API/DATABASE/DEPLOYMENT/DEMO references updated; `SELLABLE_ARCHITECTURE.md` §53 records the UCP pin and ACP scaffold status
+- Docs: API/DATABASE/DEPLOYMENT/DEMO references updated; `architecture.md` §53 records the UCP pin and ACP scaffold status
 
-### Revamp (target architecture SELLABLE_ARCHITECTURE.md, Phases 0–8)
+### Revamp (target architecture, Phases 0–8)
 - Foundation: agent identity/reputation, delegation + authorization service (`ALLOW/DENY/REQUIRE_CUSTOMER/REQUIRE_HUMAN`), event envelope, merchant onboarding lifecycle
 - Commerce: persistent versioned carts, deterministic pricing, promotion engine (10 primitives, eligibility/stacking/budgets), bounded quotes/negotiation, checkout FSM with hash-bound authorization, GST tax, shipping + basic fulfillment, returns/exchanges/refund asks
 - Trust: risk/fraud engines with tiers and signals, trust recording, checkout risk gating, unified policy-on-grand, gateway delegation enforcement, support cases + escalation payloads
@@ -26,7 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Ecosystem: connector framework (custom REST live), carrier adapters, Stripe test-mode rail behind the provider protocol, usage-metered billing, fail-closed admin surface
 - Sweep: `/v1/*` version aliases on every route, delegation frequency/category enforcement, normalized payment receipts, bot-abuse detection, PII redaction on case/return paths, cart/quote/checkout + profile/permissions/read CS tools, transaction replay endpoint, agent/commerce metric rollups, readiness endpoint, currency-mismatch + sweep tests
 - Console: Support chat, Evaluations, Connectors pages; Operations gains deliveries/billing/readiness; onboarding readiness + replay/metrics API coverage
-- `ARCHITECTURE.md` retired to a pointer; `docs/AGENT_INTEGRATION.md` and `docs/CONNECTORS.md` added
+- Retired architecture pointer consolidated into `architecture.md`; `docs/AGENT_INTEGRATION.md` and `docs/CONNECTORS.md` added
 
 ### Added
 - LLM provider abstraction (`agents/llm/`) — `get_llm()` factory with openai, openrouter, anthropic, google, and mock adapters
@@ -96,7 +96,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `agents/seller/agent.py` — imports `SellerTools` from `tools.py`
 - `agents/buyer/agent.py` — imports `BuyerTools` from `tools.py`
 - `sellable/main.py` — added refund endpoint, auth dependencies
-- `ARCHITECTURE.md` — updated repo layout section
+- `architecture.md` — updated repository layout section
 - Tests updated to include `X-Agent-Key` header
 
 ### Removed

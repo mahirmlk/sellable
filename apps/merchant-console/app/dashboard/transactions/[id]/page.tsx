@@ -16,12 +16,14 @@ import { RotateCcw, ExternalLink, PackageCheck, Copy, Download } from "lucide-re
 import { Breadcrumbs } from "@/components/dashboard/breadcrumbs";
 import { StatusBadge, PolicyBadge } from "@/components/dashboard/status-badge";
 import { MoneyValue } from "@/components/dashboard/money-value";
-import { formatPaise, formatDateTime, formatTimestamp } from "@/lib/formatters";
+import { formatPaise, formatDateTime, formatTimestamp, paymentFailureLabel } from "@/lib/formatters";
 import {
   getConsoleApprovals,
   getConsoleTransactionDetail,
   refundOrder,
   fulfillOrder,
+  acknowledgeInventorySourceOrder,
+  isDemoMode,
   ApiError,
   type ConsoleApproval,
   type ConsoleTransactionDetail,
@@ -133,6 +135,9 @@ export default function TransactionDetailPage() {
   // Defaults to the full order amount when the dialog opens.
   const [refundAmountRupees, setRefundAmountRupees] = useState("");
   const [fulfilling, setFulfilling] = useState(false);
+  const [acknowledgingInventory, setAcknowledgingInventory] = useState(false);
+  const [inventoryAckDialogOpen, setInventoryAckDialogOpen] = useState(false);
+  const [acknowledgedOrderId, setAcknowledgedOrderId] = useState<string | null>(null);
 
   const fetchData = useCallback(async () => {
     setLoading(true);
@@ -236,6 +241,35 @@ export default function TransactionDetailPage() {
     }
   }, [tx, fulfilling, fetchData]);
 
+  // This owner action releases a committed-stock offset only after the merchant
+  // has applied this specific order in the source inventory system.
+  const handleAcknowledgeInventory = useCallback(async () => {
+    if (!tx || acknowledgingInventory) return;
+    const orderId = tx.id;
+    setAcknowledgingInventory(true);
+    try {
+      const result = await acknowledgeInventorySourceOrder(orderId);
+      setAcknowledgedOrderId(orderId);
+      setInventoryAckDialogOpen(false);
+      await fetchData();
+      toast({
+        tone: "success",
+        title: result.status === "already_acknowledged" ? "Source sync already acknowledged" : "Source sync acknowledged",
+        description: "This order's committed stock offset has been released.",
+      });
+    } catch (err) {
+      toast({
+        tone: "error",
+        title: err instanceof ApiError && err.status === 403 ? "Owner access required" : "Could not acknowledge source sync",
+        description: err instanceof ApiError && err.status === 403
+          ? "Only a merchant owner can confirm inventory source sync."
+          : "Confirm that this exact order has been applied in the source inventory system, then retry.",
+      });
+    } finally {
+      setAcknowledgingInventory(false);
+    }
+  }, [tx, acknowledgingInventory, fetchData]);
+
   const handleExportItems = useCallback(() => {
     if (!detail) return;
     const rows = (detail.items ?? []).map((item) => ({
@@ -310,12 +344,7 @@ export default function TransactionDetailPage() {
         ? "APPROVED"
         : null;
   const buyerLabel = tx.buyer.type === "human" ? "Human" : "AI Buyer";
-  // `failure_reason` is part of the PaymentAttemptPayload contract. The order
-  // detail only carries it when a failed payment attempt reported one — read
-  // it defensively and render only when the field actually exists (never invented).
-  const rawFailureReason = (detail as { failure_reason?: unknown }).failure_reason;
-  const failureReason =
-    typeof rawFailureReason === "string" && rawFailureReason.length > 0 ? rawFailureReason : null;
+  const failureReason = paymentFailureLabel(detail.failure_reason);
   // Partial-refund amount: rupees input converted to paise. Valid when > 0
   // and <= the full order amount; the confirm button is disabled otherwise.
   const refundParsed = parseFloat(refundAmountRupees);
@@ -358,6 +387,17 @@ export default function TransactionDetailPage() {
             >
               <RotateCcw size={12} /> View replay
             </Link>
+            {!isDemoMode() && (tx.status === "PAID" || tx.status === "FULFILLED") && (
+              <button
+                type="button"
+                onClick={() => setInventoryAckDialogOpen(true)}
+                disabled={acknowledgingInventory || acknowledgedOrderId === tx.id}
+                className="inline-flex items-center gap-2 h-9 px-4 rounded-full bg-panel border border-hairline text-[13px] font-medium text-ink-2 hover:text-ink transition-all cursor-pointer disabled:opacity-50"
+              >
+                <PackageCheck size={12} />
+                {acknowledgedOrderId === tx.id ? "Source sync acknowledged" : "Acknowledge source sync"}
+              </button>
+            )}
             {tx.status === "PAID" && (
               <button
                 onClick={() => void handleFulfill()}
@@ -780,6 +820,29 @@ export default function TransactionDetailPage() {
           )}
         </>
       )}
+
+      <ConfirmDialog
+        open={inventoryAckDialogOpen}
+        title="Confirm source inventory sync"
+        description={
+          <div className="space-y-2">
+            <p>
+              Confirm only after your source inventory system has applied this exact order
+              ({tx.id}). This releases the committed stock offset and can increase
+              available stock.
+            </p>
+            <p className="text-[12px]">
+              This action is for merchant owners. A stock-count refresh alone is not confirmation.
+            </p>
+          </div>
+        }
+        confirmLabel="Acknowledge sync"
+        tone="primary"
+        typeToConfirm="SYNCED"
+        busy={acknowledgingInventory}
+        onConfirm={() => void handleAcknowledgeInventory()}
+        onCancel={() => setInventoryAckDialogOpen(false)}
+      />
 
       {/* Irreversible: refund only proceeds after typing REFUND in the dialog. */}
       <ConfirmDialog

@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.pool import StaticPool
 
-from sellable.connectors.base import ConnectorConfig
+from sellable.connectors.base import ConnectorConfig, ConnectorError
 from sellable.connectors.rest import RestConnector
 from sellable.connectors.service import ConnectorService
 from sellable.core import CommerceCore
@@ -111,6 +111,42 @@ def test_normalize_maps_source_to_canonical(commerce_core: CommerceCore) -> None
     assert widget.attributes["vendor"] == "acme"
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("price_paise", True),
+        ("price_paise", 12_000.9),
+        ("price_paise", "12000"),
+        ("price_paise", 0),
+        ("price_paise", -1),
+        ("floor_paise", True),
+        ("floor_paise", 9_000.5),
+        ("floor_paise", "9000"),
+        ("floor_paise", 0),
+        ("floor_paise", -1),
+        ("stock", True),
+        ("stock", 2.9),
+        ("stock", "2"),
+        ("stock", -1),
+    ],
+)
+def test_normalize_rejects_coerced_or_out_of_range_catalog_integers(
+    commerce_core: CommerceCore, field: str, value
+) -> None:
+    connector = RestConnector(_config(commerce_core))
+    record = {
+        "sku": "EXT-BAD",
+        "title": "Malformed source record",
+        "price_paise": 12_000,
+        "floor_paise": 9_000,
+        "stock": 2,
+    }
+    record[field] = value
+
+    with pytest.raises(ConnectorError, match="must be an integer"):
+        connector.normalize(record, commerce_core.merchant_scope)
+
+
 def test_unknown_provider_rejected(commerce_core: CommerceCore) -> None:
     from sellable.connectors.service import connector_for
 
@@ -159,6 +195,38 @@ def test_sync_failure_leaves_catalog_untouched(
         core.connector_sync("con_test_01", trace_id=trace_id)
     assert len(core.catalog.all()) == before
     actions = [e.action for e in core.ledger.for_trace(trace_id)]
+    assert "connector.sync_failed" in actions
+
+
+def test_malformed_catalog_values_fail_sync_without_partial_upserts(
+    commerce_core: CommerceCore,
+) -> None:
+    core = commerce_core
+    trace_id = _trace()
+    core.connector_register(_config(core, "http://unused"), trace_id=trace_id)
+    before = len(core.catalog.all())
+    source_records = [
+        {
+            "sku": "EXT-GOOD",
+            "title": "Would otherwise be imported",
+            "price_paise": 12_000,
+            "stock": 2,
+        },
+        {
+            "sku": "EXT-BAD",
+            "title": "Fractional source price",
+            "price_paise": 12_000.9,
+            "stock": 2,
+        },
+    ]
+
+    with pytest.raises(ConnectorError, match="price_paise must be an integer"):
+        core.connector_sync(
+            "con_test_01", trace_id=trace_id, fetcher=lambda **_kwargs: source_records
+        )
+
+    assert len(core.catalog.all()) == before
+    actions = [event.action for event in core.ledger.for_trace(trace_id)]
     assert "connector.sync_failed" in actions
 
 

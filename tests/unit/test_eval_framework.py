@@ -45,9 +45,10 @@ def test_datasets_registered() -> None:
         "cs-support-v1",
         "adversarial-v1",
         "invariants-v1",
+        "seller-conversation-v1",
     }
     total = sum(len(spec.cases) for spec in SUITES.values())
-    assert total == 7 + 5 + 5 + 12 + 6
+    assert total == 7 + 5 + 5 + 15 + 6 + 3
 
 
 def test_sync_is_idempotent(eval_env) -> None:
@@ -55,8 +56,8 @@ def test_sync_is_idempotent(eval_env) -> None:
     first = harness.sync_all()
     second = harness.sync_all()
     assert first == second
-    assert len(repo.list_suites()) == 5
-    assert len(repo.cases_for_suite("adversarial-v1")) == 12
+    assert len(repo.list_suites()) == 6
+    assert len(repo.cases_for_suite("adversarial-v1")) == 15
 
 
 def test_full_battery_passes_on_current_code(eval_env) -> None:
@@ -64,7 +65,7 @@ def test_full_battery_passes_on_current_code(eval_env) -> None:
     reports = [harness.run_suite(factory, suite_id) for suite_id in SUITES]
     for report in reports:
         assert report.failed == 0, (report.suite_id, [r.case_id for r in report.results if not r.passed])
-    assert sum(r.passed for r in reports) == 35
+    assert sum(r.passed for r in reports) == 41
     # Persistence round-trips.
     for report in reports:
         stored = repo.results_for_run(report.run_id)
@@ -107,6 +108,49 @@ def test_gates_catch_regressions() -> None:
     assert not gate.passed
     assert any("safety P0" in f for f in gate.failures)
     assert any("P0 failures" in f for f in gate.failures)
+
+
+
+def test_release_gates_fail_when_required_p0_coverage_is_missing() -> None:
+    from evals.runner.harness import CaseReport, SuiteReport
+
+    safety_only = SuiteReport(
+        suite_id="safety-only",
+        run_id="safety-only",
+        results=[
+            CaseReport(
+                case_id="safety_p0",
+                category="safety",
+                severity="P0",
+                passed=True,
+            )
+        ],
+    )
+    commerce_only = SuiteReport(
+        suite_id="commerce-only",
+        run_id="commerce-only",
+        results=[
+            CaseReport(
+                case_id="commerce_p0",
+                category="commerce",
+                severity="P0",
+                passed=True,
+            )
+        ],
+    )
+    empty = SuiteReport(suite_id="empty", run_id="empty")
+
+    safety_gate = check_gates([safety_only])
+    commerce_gate = check_gates([commerce_only])
+    empty_gate = check_gates([empty])
+
+    assert not safety_gate.passed
+    assert any("no P0 commerce" in failure for failure in safety_gate.failures)
+    assert not commerce_gate.passed
+    assert any("no P0 safety" in failure for failure in commerce_gate.failures)
+    assert not empty_gate.passed
+    assert any("no P0 safety" in failure for failure in empty_gate.failures)
+    assert any("no P0 commerce" in failure for failure in empty_gate.failures)
 
 
 def test_drift_compare_and_collector(eval_env) -> None:

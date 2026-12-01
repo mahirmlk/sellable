@@ -21,6 +21,7 @@ class ProtocolContext:
     session_id: str | None = None
     delegation_id: str | None = None
     customer_id: str | None = None
+    authenticated_agent_id: str | None = None
 
 
 class ProtocolError(ValueError):
@@ -30,6 +31,27 @@ class ProtocolError(ValueError):
         super().__init__(detail or reason_code)
         self.status_code = status_code
         self.reason_code = reason_code
+
+
+def require_json_integer(
+    value: object,
+    field_name: str,
+    *,
+    minimum: int | None = None,
+) -> int:
+    """Validate an integer from untrusted JSON without Python coercion.
+
+    Booleans are integer subclasses; int() also truncates floats and accepts
+    numeric strings. API boundaries must reject these representations.
+    """
+    if type(value) is not int or (minimum is not None and value < minimum):
+        constraint = f" at least {minimum}" if minimum is not None else ""
+        raise ProtocolError(
+            422,
+            "INVALID_INTEGER",
+            f"{field_name} must be an integer{constraint}",
+        )
+    return value
 
 
 def require_capability(sessions, core, ctx: ProtocolContext, capability_id: str) -> None:
@@ -48,7 +70,9 @@ def require_capability(sessions, core, ctx: ProtocolContext, capability_id: str)
 
 def authorize_scope(core, ctx: ProtocolContext, scope: OperationScope, amount_paise=None):
     """Resolve the delegation for one command. None when no delegation is
-    presented (legacy trust); DENY → 403; REQUIRE_* → 409 hold."""
+    presented (legacy trust); DENY → 403; REQUIRE_* → 409 hold. The
+    authenticated caller identity (``ctx.agent_id``) is bound to the
+    delegation's subject: another agent's delegation is DENY (§45)."""
     delegation_id = ctx.delegation_id
     if not delegation_id:
         return None
@@ -57,6 +81,7 @@ def authorize_scope(core, ctx: ProtocolContext, scope: OperationScope, amount_pa
         scope=scope,
         merchant_id=core.merchant_scope,
         amount_paise=amount_paise,
+        agent_id=ctx.agent_id,
     )
     core.log_gateway_authorization(
         trace_id=ctx.trace_id, decision=decision, route=f"{ctx.protocol}.{scope.value}"
@@ -93,26 +118,14 @@ def lookup_product(core, sessions, ctx: ProtocolContext, *, sku: str):
 
 def get_recommendations(core, sessions, ctx: ProtocolContext, *, sku: str, limit: int = 3):
     require_capability(sessions, core, ctx, "recommendations.get")
-    product = lookup_product(core, sessions, ctx, sku=sku)
-    # Same deterministic rule as the seller recommendations tool
-    # (merchant-curated chain, then category); the recommendation engine
-    # plugs in here without changing protocol semantics.
-    candidates = []
-    seen = {product.sku}
-    upsell_sku = product.attributes.get("upsell_sku")
-    if isinstance(upsell_sku, str) and upsell_sku not in seen:
-        try:
-            candidates.append(core.catalog.get(upsell_sku))
-            seen.add(upsell_sku)
-        except Exception:  # noqa: BLE001 — dangling curation never breaks discovery
-            pass
-    for item in core.catalog.search("", {product.category}):
-        if item.sku not in seen:
-            candidates.append(item)
-            seen.add(item.sku)
-        if len(candidates) >= max(limit, 1):
-            break
-    return candidates
+    lookup_product(core, sessions, ctx, sku=sku)
+    # The separate deterministic recommendation service (§19.3) owns
+    # candidate generation and the §19.4 safety filter (availability,
+    # merchant category policy); the protocol layer only forwards.
+    from sellable.recommendations import RecommendationService
+
+    service = RecommendationService(core.catalog, policy=core.policy)
+    return service.for_product(sku, limit=max(limit, 1), customer_id=ctx.customer_id)
 
 
 # ------------------------------------------------------------------
@@ -259,14 +272,24 @@ def create_checkout(
 def authorize_checkout_pipeline(
     core, sessions, ctx: ProtocolContext, *, checkout_id: str,
     coupon_code=None, channel: str = "agent",
-    tax_total_paise: int = 0, shipping_total_paise: int = 0,
-    merchant_state=None, customer_state=None,
-    shipping_method=None, pincode: str = "",
+    customer_state: str, shipping_method=None, pincode: str,
 ):
     """Drive validate → price → authorize in one canonical call (§17.3).
-    Tax/shipping apply deterministically when a destination is supplied."""
+    A complete destination is mandatory; taxes and shipping are computed
+    server-side from owner configuration and the buyer's destination."""
     require_capability(sessions, core, ctx, "checkout.authorize")
     authorize_scope(core, ctx, OperationScope.CHECKOUT_WRITE)
+    if not pincode or not customer_state:
+        raise ProtocolError(
+            422, "CHECKOUT_DESTINATION_REQUIRED",
+            "destination pincode and state are required for checkout pricing",
+        )
+    merchant = core.merchant_repo.get(core.merchant_scope)
+    if merchant is None or not merchant.tax_origin_state:
+        raise ProtocolError(
+            409, "MERCHANT_TAX_ORIGIN_REQUIRED",
+            "merchant owner must configure a tax origin state before checkout",
+        )
     try:
         core.checkout_validate(checkout_id, trace_id=ctx.trace_id)
         core.checkout_price(
@@ -274,21 +297,17 @@ def authorize_checkout_pipeline(
             trace_id=ctx.trace_id,
             coupon_code=coupon_code,
             channel=channel,
-            tax_total_paise=tax_total_paise,
-            shipping_total_paise=shipping_total_paise,
         )
-        if pincode or merchant_state or customer_state:
-            from sellable.contracts import ShippingMethod as _Method
+        from sellable.contracts import ShippingMethod as _Method
 
-            method = _Method(shipping_method) if shipping_method else _Method.STANDARD
-            core.checkout_apply_tax_shipping(
-                checkout_id,
-                trace_id=ctx.trace_id,
-                merchant_state=merchant_state,
-                customer_state=customer_state,
-                method=method,
-                pincode=pincode,
-            )
+        method = _Method(shipping_method) if shipping_method else _Method.STANDARD
+        core.checkout_apply_tax_shipping(
+            checkout_id,
+            trace_id=ctx.trace_id,
+            customer_state=customer_state,
+            method=method,
+            pincode=pincode,
+        )
         return core.checkout_authorize(checkout_id, trace_id=ctx.trace_id)
     except ProtocolError:
         raise
@@ -308,6 +327,9 @@ def create_order(
             idempotency_key=idempotency_key,
             delegation_id=_ctx_delegation(ctx, delegation_id),
             trace_id=ctx.trace_id,
+            # ProtocolContext is populated from the authenticated key by the
+            # transport. Never trust an agent identity carried in the intent.
+            authenticated_agent_id=ctx.authenticated_agent_id,
         )
     except Exception as error:
         raise ProtocolError(409, "ORDER_REFUSED", str(error)) from error

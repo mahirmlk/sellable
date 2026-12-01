@@ -1,4 +1,4 @@
--- Phase 2c tax/shipping/fulfillment/returns (SELLABLE_ARCHITECTURE.md
+-- Phase 2c tax/shipping/fulfillment/returns (architecture.md
 -- §22, §23, §26, §38).
 --
 -- New tables (created by SQLAlchemy Base.metadata.create_all; this file

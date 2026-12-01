@@ -151,6 +151,7 @@ def captured_event(order, provider_link_id: str) -> dict[str, object]:
                     "order_id": provider_link_id,
                     "status": "captured",
                     "amount": order.amount_paise,
+                    "currency": "INR",
                 }
             }
         },
@@ -286,7 +287,7 @@ def test_continue_after_approval_starts_payment_exactly_once(
     core.approve_order(order_id)
     consent = core.issue_consent(order_id)
     mission_service.note_approval(
-        merchant_id=core.merchant_scope, order_id=order_id, consent_id=consent.consent_id
+        merchant_id=core.merchant_scope, order_id=order_id
     )
 
     first = mission_service.continue_mission(

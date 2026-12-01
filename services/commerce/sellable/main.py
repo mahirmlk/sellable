@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -10,12 +11,14 @@ import re
 import secrets
 import threading
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
+from sqlalchemy.engine import make_url
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
@@ -32,7 +35,7 @@ from agents.runtime.versions import CUSTOMER_SERVICE_AGENT_ID, SELLER_AGENT_ID
 from agents.seller.intent import TurnKind, classify_buyer_message
 from sellable.auth import AgentApiKey, get_agent_api_key, get_agent_api_key_signed
 from sellable.buyer_missions import BuyerMissionService, UnknownBuyerMissionError
-from sellable.config import settings
+from sellable.config import _parse_cors_origins, settings
 from sellable.contracts import (
     AgentProfile,
     BuyerMission,
@@ -54,6 +57,7 @@ from sellable.contracts import (
     ConsentStatus,
     IntentMandate,
     LedgerActor,
+    LedgerEvent,
     MerchantPolicy,
     OrderCreateRequest,
     OrderStatus,
@@ -65,9 +69,12 @@ from sellable.contracts import (
     PolicyVerdict,
     Product,
     RefundCreateRequest,
+    StrictModel,
 )
+from sellable.checkout import CheckoutHoldError
 from sellable.core import CommerceCore, IdempotencyReuseError
 from sellable.delegations import OperationScope
+from sellable.contracts import utc_now
 from sellable.protocols import a2a, dispatch, mcp, ucp
 from sellable.protocols.capabilities import build_merchant_profile
 from sellable.protocols.dispatch import ProtocolContext, ProtocolError
@@ -88,6 +95,7 @@ from sellable.merchant_auth import (
     get_merchant_session,
 )
 from sellable.middleware import RequestBodyCaptureMiddleware
+from sellable.tracing import trace_middleware
 from sellable.payments.razorpay import (
     InvalidWebhookSignatureError,
     RazorpayAdapter,
@@ -108,6 +116,7 @@ from sellable.registry import (
 )
 from sellable.repositories import (
     CatalogRepository,
+    InventoryRepository,
     CheckoutSessionRepository,
     IdentityLinkRepository,
     MerchantRepository,
@@ -116,6 +125,7 @@ from sellable.repositories import (
     ProtocolSessionRepository,
 )
 from sellable.status import build_status
+from sellable.tax import normalize_indian_state_code
 
 logging.basicConfig(
     level=logging.INFO,
@@ -123,7 +133,55 @@ logging.basicConfig(
 )
 logger = logging.getLogger("sellable")
 
-limiter = Limiter(key_func=get_remote_address)
+class TypedLimiter(Limiter):
+    """Preserve endpoint annotations when SlowAPI wraps route functions.
+
+    FastAPI evaluates postponed annotations using the wrapped function's
+    globals. SlowAPI's wrapper lives in its own module, so Pydantic request
+    models can otherwise be misclassified as query parameters. An evaluated
+    signature keeps request bodies and dependency types intact.
+    """
+
+    def limit(self, *args, **kwargs):
+        apply_limit = super().limit(*args, **kwargs)
+
+        def decorate(endpoint):
+            wrapped = apply_limit(endpoint)
+            try:
+                wrapped.__signature__ = inspect.signature(endpoint, eval_str=True)
+            except (NameError, TypeError, ValueError):
+                # Leave the original signature path in place for dynamically
+                # generated endpoints whose annotations cannot be evaluated.
+                pass
+            return wrapped
+
+        return decorate
+
+
+class CheckoutAuthorizeRequest(StrictModel):
+    checkout_id: str = Field(min_length=1, max_length=128)
+    customer_state: str = Field(pattern=r"^[A-Za-z]{2}$")
+    pincode: str = Field(pattern=r"^[0-9]{6}$")
+    shipping_method: str = Field(default="standard", min_length=1, max_length=16)
+    coupon_code: str | None = Field(default=None, max_length=64)
+    channel: str = Field(default="agent", min_length=1, max_length=32)
+
+    @field_validator("customer_state")
+    @classmethod
+    def recognized_customer_state(cls, value: str) -> str:
+        return normalize_indian_state_code(value, label="destination state")
+
+
+class MerchantTaxOriginRequest(StrictModel):
+    state: str = Field(pattern=r"^[A-Za-z]{2}$")
+
+    @field_validator("state")
+    @classmethod
+    def recognized_origin_state(cls, value: str) -> str:
+        return normalize_indian_state_code(value, label="tax origin state")
+
+
+limiter = TypedLimiter(key_func=get_remote_address)
 
 
 def _assert_single_worker() -> None:
@@ -177,13 +235,204 @@ def _assert_no_demo_key_configured() -> None:
         )
 
 
+def _assert_production_configuration() -> None:
+    """Reject configuration that would make a production deploy unsafe.
+
+    SQLite is suitable for a local demo, but the container filesystem is not a
+    durable system of record and the application has single-process money
+    invariants. Production therefore requires Postgres and an explicit browser
+    origin allowlist instead of silently accepting the development defaults.
+    """
+    if settings.is_dev_environment:
+        return
+
+    if not settings.maintenance_worker_enabled:
+        raise RuntimeError(
+            "Production requires the maintenance worker for durable outbox delivery "
+            "and checkout/session expiry."
+        )
+
+    if not settings.database_url.lower().startswith("postgresql+psycopg://"):
+        raise RuntimeError(
+            "Production requires a PostgreSQL DATABASE_URL using the installed "
+            "psycopg driver; SQLite is only supported for development and tests."
+        )
+    database_sslmode = make_url(settings.database_url).query.get("sslmode")
+    if database_sslmode not in ("require", "verify-ca", "verify-full"):
+        raise RuntimeError(
+            "Production DATABASE_URL must require TLS with sslmode=require, "
+            "verify-ca, or verify-full."
+        )
+    cors_origins = _parse_cors_origins(os.getenv("CORS_ORIGINS"))
+    if not cors_origins:
+        raise RuntimeError(
+            "Production requires CORS_ORIGINS with explicit trusted frontend origins."
+        )
+    for origin in cors_origins:
+        try:
+            parsed_origin = urlsplit(origin)
+            _ = parsed_origin.port  # validate malformed ports
+        except ValueError as error:
+            raise RuntimeError("Production CORS_ORIGINS contains an invalid origin.") from error
+        if (
+            parsed_origin.scheme != "https"
+            or not parsed_origin.hostname
+            or parsed_origin.username is not None
+            or parsed_origin.password is not None
+            or parsed_origin.path not in ("", "/")
+            or parsed_origin.query
+            or parsed_origin.fragment
+            or parsed_origin.hostname.startswith("*.")
+        ):
+            raise RuntimeError(
+                "Production CORS_ORIGINS must contain exact HTTPS origins without paths or wildcards."
+            )
+    if not settings.supabase_url or not settings.supabase_url.startswith("https://"):
+        raise RuntimeError("Production requires an HTTPS SUPABASE_URL.")
+    if not settings.supabase_anon_key or not settings.supabase_service_role_key:
+        raise RuntimeError(
+            "Production requires SUPABASE_ANON_KEY and SUPABASE_SERVICE_ROLE_KEY."
+        )
+    if not settings.agent_api_key_hashes:
+        raise RuntimeError("Production requires BUYER_AGENT_API_KEY_HASH entries.")
+    if any(re.fullmatch(r"[0-9a-f]{64}", value) is None for value in settings.agent_api_key_hashes):
+        raise RuntimeError(
+            "Every BUYER_AGENT_API_KEY_HASH entry must be a lowercase SHA-256 hex digest."
+        )
+    if not settings.agent_hmac_secret or len(settings.agent_hmac_secret.encode("utf-8")) < 32:
+        raise RuntimeError(
+            "Production requires BUYER_AGENT_HMAC_SECRET with at least 32 UTF-8 bytes."
+        )
+
+
+# ---------------------------------------------------------------------------
+# Background maintenance worker (§46.1): the durable outbox must drain and
+# carts/checkouts/sessions must expire even with no inbound traffic. A
+# daemon thread is enough while the deployment stays single-process
+# (enforced at startup); a queue worker can replace it without changing
+# the touched interfaces.
+# ---------------------------------------------------------------------------
+
+_MAINTENANCE_STOP = threading.Event()
+_MAINTENANCE_LOCK = threading.Lock()
+_MAINTENANCE_THREAD: threading.Thread | None = None
+_MAINTENANCE_LAST_SUCCESS: datetime | None = None
+_MAINTENANCE_LAST_ERROR: str | None = None
+
+
+def _maintenance_tick() -> bool:
+    """Run one expiry/outbox sweep and report whether every merchant succeeded."""
+    _drain_bus_best_effort()
+    merchant_repo = MerchantRepository()
+    failed = False
+    after_merchant_id = None
+    while True:
+        merchants = merchant_repo.list_page(
+            limit=100, after_merchant_id=after_merchant_id
+        )
+        if not merchants:
+            break
+        for record in merchants:
+            merchant_id = record.merchant_id
+            try:
+                core = registry.get(merchant_id)
+                core.cart_service.expire_due(merchant_id)
+                core.checkout_service.expire_due(merchant_id)
+                core.expire_stale_unpaid_orders(
+                    expire_payment_order=lambda order_id, scoped_core: (
+                        payment_service.cancel_provider_link_for_expiry(
+                            order_id, commerce=scoped_core
+                        )
+                    )
+                )
+                session_service.expire_due(merchant_id)
+            except Exception as error:  # noqa: BLE001 — sweeps never kill the worker
+                failed = True
+                logger.warning(
+                    "Maintenance sweep failed for %s (%s)",
+                    merchant_id,
+                    type(error).__name__,
+                )
+        after_merchant_id = merchants[-1].merchant_id
+    return failed
+
+
+def _maintenance_loop() -> None:
+    interval = max(10, settings.maintenance_interval_seconds)
+    while not _MAINTENANCE_STOP.is_set():
+        failed = False
+        try:
+            failed = _maintenance_tick()
+        except Exception as error:  # noqa: BLE001 — keep worker alive and expose failure
+            failed = True
+            logger.warning("Maintenance tick failed (%s)", type(error).__name__)
+        with _MAINTENANCE_LOCK:
+            global _MAINTENANCE_LAST_SUCCESS, _MAINTENANCE_LAST_ERROR
+            if failed:
+                _MAINTENANCE_LAST_ERROR = "sweep_failed"
+            else:
+                _MAINTENANCE_LAST_SUCCESS = utc_now()
+                _MAINTENANCE_LAST_ERROR = None
+        if _MAINTENANCE_STOP.wait(interval):
+            return
+
+
+def _maintenance_readiness() -> str:
+    """Return an operator-safe maintenance status without exposing exceptions."""
+    if not settings.maintenance_worker_enabled:
+        return "ok" if settings.is_dev_environment else "unavailable"
+    with _MAINTENANCE_LOCK:
+        thread = _MAINTENANCE_THREAD
+        last_success = _MAINTENANCE_LAST_SUCCESS
+        last_error = _MAINTENANCE_LAST_ERROR
+    if thread is None or not thread.is_alive():
+        return "unavailable"
+    if last_error:
+        return "degraded"
+    if last_success is None:
+        return "initializing"
+    max_age = max(120, 3 * settings.maintenance_interval_seconds)
+    if (utc_now() - last_success).total_seconds() > max_age:
+        return "stale"
+    return "ok"
+
+
+def _start_maintenance_worker() -> None:
+    global _MAINTENANCE_THREAD
+    if not settings.maintenance_worker_enabled:
+        logger.info("Maintenance worker disabled (env=%s)", settings.environment)
+        return
+    _MAINTENANCE_STOP.clear()
+    thread = threading.Thread(
+        target=_maintenance_loop, name="sellable-maintenance", daemon=True
+    )
+    thread.start()
+    with _MAINTENANCE_LOCK:
+        _MAINTENANCE_THREAD = thread
+    logger.info(
+        "Maintenance worker started (interval=%ss)", settings.maintenance_interval_seconds
+    )
+
+
+
 @asynccontextmanager
+
 async def lifespan(_: FastAPI):
     logger.info("Starting SELLABLE Commerce Core")
     _assert_single_worker()
     _assert_no_demo_key_configured()
+    _assert_production_configuration()
     initialise_database()
     logger.info("Database initialized")
+    if (
+        not settings.is_dev_environment
+        and InventoryRepository().has_unreserved_active_payment_orders()
+    ):
+        raise RuntimeError(
+            "Startup refused: legacy PAYMENT_PENDING/PAYMENT_FAILED orders lack "
+            "inventory reservations. Stop new checkouts and cancel/verify every "
+            "open provider link on the previous version before rolling out."
+        )
     # Non-blocking JWKS warm: daemon thread only, startup never waits on it.
     try:
         from sellable.supabase_jwt import warm_jwks_cache
@@ -191,7 +440,12 @@ async def lifespan(_: FastAPI):
         warm_jwks_cache()
     except Exception as exc:  # noqa: BLE001 — warm must never break startup
         logger.debug("JWKS warm skipped: %s", exc)
+    # Checkout expiry releases inventory only after cancelling unpaid payment
+    # links. If maintenance cannot start, production must not accept orders that
+    # may hold stock indefinitely.
+    _start_maintenance_worker()
     yield
+    _MAINTENANCE_STOP.set()
     logger.info("Shutting down SELLABLE Commerce Core")
 
 
@@ -211,13 +465,11 @@ app.add_middleware(
     allow_origins=list(settings.cors_origins),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "PUT", "HEAD", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Agent-Key", "Accept", "X-Agent-Id", "X-Timestamp", "X-Nonce", "X-Signature", "X-Trace-Id", "X-Delegation-Id", "X-Session-Id", "X-Protocol", "X-Customer-Id"],
+    allow_headers=["Authorization", "Content-Type", "X-Agent-Key", "Accept", "X-Agent-Id", "X-Timestamp", "X-Nonce", "X-Signature", "X-Signature-Version", "X-Trace-Id", "X-Delegation-Id", "X-Session-Id", "X-Protocol", "X-Customer-Id"],
     max_age=600,
 )
 
 app.add_middleware(RequestBodyCaptureMiddleware)
-
-from sellable.tracing import trace_middleware
 
 app.middleware("http")(trace_middleware)
 
@@ -263,7 +515,7 @@ def _make_llm() -> tuple[object | None, str | None]:
     try:
         return get_llm(), None
     except Exception as exc:
-        logger.error("LLM adapter initialization failed: %s", exc)
+        logger.error("LLM adapter initialization failed (%s)", type(exc).__name__)
         return None, str(exc)
 
 
@@ -279,6 +531,11 @@ def _agent_recorder(core: CommerceCore, agent_id: str):
 _seller_llm, _llm_init_error = _make_llm()
 
 # Create tables and the real demo-merchant records before wiring components.
+# Enforce the single-process money invariant and production storage/origin
+# settings before any database is opened; this module initializes repositories
+# during import for the current runtime.
+_assert_single_worker()
+_assert_production_configuration()
 initialise_database()
 registry = MerchantRegistry()
 registry.ensure_demo_merchant()
@@ -299,6 +556,8 @@ payment_service = PaymentService(commerce_core, RazorpayAdapter(settings), core_
 refund_service = RefundService(commerce_core, RazorpayAdapter(settings))
 buyer_mission_service = BuyerMissionService()
 session_service = ProtocolSessionService(ProtocolSessionRepository())
+# Retained as a default service handle for existing internal integrations;
+# request handlers bind identity operations to the selected merchant core.
 identity_service = IdentityLinkService(IdentityLinkRepository())
 
 
@@ -314,6 +573,36 @@ def merchant_buyer_agent(core: CommerceCore) -> BuyerAgent:
 def merchant_core(session: MerchantSession) -> CommerceCore:
     """Return the caller's own merchant core (scoped catalog, policy, orders)."""
     return registry.get(session.merchant_id)
+
+
+def _issue_buyer_consent(
+    core: CommerceCore, order_id: str, user: AuthenticatedUser
+) -> dict[str, object]:
+    """Issue or safely replay consent only for the persisted customer principal."""
+    try:
+        order = core.get_order(order_id)
+        customer_id = core.order_customer_id(order_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Order not found") from None
+    if not user.auth_user_id or customer_id != user.auth_user_id:
+        # Keep foreign and mismatched order IDs indistinguishable.
+        raise HTTPException(status_code=404, detail="Order not found")
+    try:
+        consent = core.issue_consent(
+            order_id, approved_by_user_id=user.auth_user_id
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {
+        "consent_id": consent.consent_id,
+        "order_id": consent.order_id,
+        "amount_paise": consent.amount_paise,
+        "payee_id": consent.payee_id,
+        "purpose": consent.purpose,
+        "expires_at": consent.expires_at.isoformat(),
+        "single_use": consent.single_use,
+        "status": consent.status,
+    }
 
 
 def require_owner(session: MerchantSession) -> None:
@@ -364,11 +653,14 @@ def _gate_delegation(
     trace_id: str,
     route: str,
     hold_status: int = 409,
+    agent_id: str | None = None,
 ) -> None:
     """Resolve an optional delegation header: DENY → 403, hold → ``hold_status``.
 
-    No header → legacy behavior unchanged. Amount binding stays at the
-    commerce layer, which re-resolves with exact totals.
+    No header → legacy behavior unchanged. ``agent_id`` is the authenticated
+    caller's agent identity; a delegation granted to another agent is denied
+    (§45). Amount binding stays at the commerce layer, which re-resolves
+    with exact totals.
     """
     try:
         enforce_delegation(
@@ -378,6 +670,7 @@ def _gate_delegation(
             amount_paise=amount_paise,
             trace_id=trace_id,
             route=route,
+            agent_id=agent_id,
         )
     except DelegationDeniedError as error:
         raise HTTPException(
@@ -423,6 +716,45 @@ def get_commerce() -> CommerceCore:
     return commerce_core
 
 
+def get_scoped_commerce(_api_key: AgentApiKey = Depends(get_agent_api_key)) -> CommerceCore:
+    """Machine-facing canonical surface resolves the *caller's* merchant core
+    (§37.2 tenant isolation): a merchant-issued agent key transacts its own
+    store, never the demo merchant. Static/env keys map to the demo merchant,
+    preserving legacy behavior. FastAPI caches the ``get_agent_api_key``
+    dependency, so authentication runs exactly once per request."""
+    return registry.get(_api_key.merchant_id)
+
+
+def get_scoped_commerce_signed(
+    _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
+) -> CommerceCore:
+    """Scoped core for mutating canonical routes (HMAC-enforced outside dev)."""
+    return registry.get(_api_key.merchant_id)
+
+
+def _seller_agent_for_key(api_key: AgentApiKey) -> SellerAgent:
+    """The platform seller agent, bound to the caller's merchant."""
+    if api_key.merchant_id == DEMO_MERCHANT_ID:
+        return seller_agent
+    core = registry.get(api_key.merchant_id)
+    return SellerAgent(core, llm=_seller_llm, recorder=_agent_recorder(core, SELLER_AGENT_ID))
+
+
+def _cs_agent_for_key(api_key: AgentApiKey) -> CustomerServiceAgent:
+    """The platform customer-service agent, bound to the caller's merchant."""
+    if api_key.merchant_id == DEMO_MERCHANT_ID:
+        return customer_service_agent
+    core = registry.get(api_key.merchant_id)
+    return CustomerServiceAgent(
+        core, llm=_seller_llm, recorder=_agent_recorder(core, CUSTOMER_SERVICE_AGENT_ID)
+    )
+
+
+def _agent_gateway_for_key(api_key: AgentApiKey) -> AgentGateway:
+    """Build a legacy agent gateway over the authenticated merchant's data."""
+    return _agent_gateway_for_core(registry.get(api_key.merchant_id))
+
+
 def get_ledger() -> LedgerRepository:
     return commerce_core.ledger
 
@@ -454,11 +786,11 @@ def health() -> dict[str, str | bool | list[str]]:
 def seller_respond(
     request: Request,
     body: SellerRequest,
-    agent: SellerAgent = Depends(get_seller_agent),
     _api_key: AgentApiKey = Depends(get_agent_api_key),
     x_trace_id: str | None = Header(default=None),
 ) -> SellerDecision:
     """Never creates an order, issues consent, or executes a payment."""
+    agent = _seller_agent_for_key(_api_key)
     return agent.respond(body, trace_id=resolve_trace_id(x_trace_id))
 
 
@@ -472,11 +804,11 @@ def seller_respond(
 def service_respond(
     request: Request,
     body: CSRequest,
-    agent: CustomerServiceAgent = Depends(get_customer_service_agent),
     _api_key: AgentApiKey = Depends(get_agent_api_key),
     x_trace_id: str | None = Header(default=None),
 ) -> CSDecision:
     """Never executes refunds, mutates account security, or overrides policy."""
+    agent = _cs_agent_for_key(_api_key)
     return agent.respond(body, trace_id=resolve_trace_id(x_trace_id))
 
 
@@ -526,6 +858,11 @@ def _protocol_result(result: object) -> object:
 def _protocol_call(fn, *args, **kwargs):
     try:
         return _protocol_result(fn(*args, **kwargs))
+    except CheckoutHoldError as error:
+        raise HTTPException(
+            status_code=409,
+            detail={"outcome": error.outcome, "reason_code": error.reason_code},
+        ) from error
     except ProtocolError as error:
         raise HTTPException(
             status_code=error.status_code,
@@ -535,32 +872,78 @@ def _protocol_call(fn, *args, **kwargs):
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 
+def _discovery_core(merchant: str | None) -> CommerceCore:
+    """Resolve the merchant core for a public discovery surface.
+
+    The surfaces are multi-tenant now: a caller may name a merchant with
+    ``?merchant=<id>``; without the parameter the demo store answers.
+    Unknown merchants 404 rather than fabricating a profile (§37.2)."""
+    if not merchant or merchant == DEMO_MERCHANT_ID:
+        return commerce_core
+    from sellable.repositories import MerchantRepository
+
+    if MerchantRepository().get(merchant) is None:
+        raise HTTPException(status_code=404, detail="Unknown merchant")
+    return registry.get(merchant)
+
+
+
+def _agent_gateway_for_core(core: CommerceCore) -> AgentGateway:
+    """Build a public discovery gateway from the selected merchant core."""
+    if core.merchant_scope == DEMO_MERCHANT_ID:
+        return agent_gateway
+    seller = SellerAgent(
+        core, llm=_seller_llm, recorder=_agent_recorder(core, SELLER_AGENT_ID)
+    )
+    return AgentGateway(core, seller)
+
+
 @app.get("/.well-known/ucp", tags=["protocol-ucp"])
 @limiter.exempt
-def ucp_well_known(request: Request) -> dict[str, object]:
+def ucp_well_known(
+    request: Request, merchant: str | None = None
+) -> dict[str, object]:
     return ucp.discovery_document(
-        commerce_core, base_url=str(request.base_url).rstrip("/")
+        _discovery_core(merchant), base_url=str(request.base_url).rstrip("/")
     )
 
 
 @app.get("/agent/profile", tags=["protocol-discovery"])
 @limiter.exempt
-def agent_profile() -> dict[str, object]:
-    """Merchant agent profile: the two platform agents and versions."""
+def agent_profile(merchant: str | None = None) -> dict[str, object]:
+    """Merchant agent profile: the two platform agents, versions, and the
+    §32.3 access tier each agent's trust evidence supports."""
     from agents.runtime.versions import VersionRegistry, seed_registry
+    from sellable.trust import AgentAccessTier, derive_access_tier
 
-    versions = seed_registry(VersionRegistry(), commerce_core.policy)
+    core = _discovery_core(merchant)
+    versions = seed_registry(VersionRegistry(), core.policy)
+    agents = []
+    for version in versions.all():
+        entry = version.as_dict()
+        tier = AgentAccessTier.PUBLIC_DISCOVERY
+        try:
+            assessment = core.trust_service.agent_assessment(
+                version.agent_id, core.merchant_scope
+            )
+            tier = derive_access_tier(assessment, agent_type="SELLABLE_INTERNAL_AGENT")
+        except Exception:  # noqa: BLE001 — discovery degrades, never fails
+            pass
+        entry["access_tier"] = tier.value
+        agents.append(entry)
     return {
-        "merchant_id": commerce_core.merchant_scope,
-        "agents": [version.as_dict() for version in versions.all()],
+        "merchant_id": core.merchant_scope,
+        "agents": agents,
     }
 
 
 @app.get("/agent/capabilities", tags=["protocol-discovery"])
 @limiter.exempt
-def agent_capabilities() -> dict[str, object]:
+def agent_capabilities(merchant: str | None = None) -> dict[str, object]:
     """Merchant capability profile for negotiation (§15.1)."""
-    return build_merchant_profile(commerce_core.merchant_scope).model_dump(mode="json")
+    return build_merchant_profile(_discovery_core(merchant).merchant_scope).model_dump(
+        mode="json"
+    )
 
 
 @app.post("/commerce/sessions/negotiate", tags=["protocol-sessions"])
@@ -568,7 +951,7 @@ def agent_capabilities() -> dict[str, object]:
 def session_negotiate(
     request: Request,
     body: AgentProfile,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce),
     _api_key: AgentApiKey = Depends(get_agent_api_key),
 ) -> dict:
     try:
@@ -587,7 +970,7 @@ def session_negotiate(
 def session_get(
     session_id: str,
     request: Request,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce),
     _api_key: AgentApiKey = Depends(get_agent_api_key),
 ) -> dict:
     try:
@@ -602,7 +985,7 @@ def session_get(
 def ucp_negotiate(
     request: Request,
     body: AgentProfile,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce),
     _api_key: AgentApiKey = Depends(get_agent_api_key),
 ) -> dict:
     try:
@@ -673,23 +1056,27 @@ def acp_checkout_session(
 def identity_link_create(
     request: Request,
     body: dict,
-    commerce: CommerceCore = Depends(get_commerce),
-    _api_key: AgentApiKey = Depends(get_agent_api_key),
+    commerce: CommerceCore = Depends(get_scoped_commerce_signed),
+    _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
     x_trace_id: str | None = Header(default=None),
 ) -> dict:
     customer_id = body.get("customer_id")
-    if not customer_id:
-        raise HTTPException(status_code=400, detail="customer_id is required")
-    link, code = identity_service.create_link(
+    if not isinstance(customer_id, str) or not customer_id.strip() or len(customer_id) > 128:
+        raise HTTPException(status_code=400, detail="customer_id must be a non-empty string")
+    requested_agent_id = body.get("agent_id")
+    if requested_agent_id is not None and requested_agent_id != _api_key.buyer_agent_id:
+        raise HTTPException(status_code=403, detail="agent_id does not match the authenticated agent")
+    service = IdentityLinkService(commerce.identity_repo)
+    link, _code = service.create_link(
         commerce.merchant_scope,
-        str(customer_id),
-        agent_id=body.get("agent_id"),
+        customer_id,
+        agent_id=_api_key.buyer_agent_id,
         protocol="rest",
         scopes=list(body.get("scopes") or []),
     )
     dumped = link.model_dump(mode="json")
     dumped.pop("link_code_hash", None)
-    dumped["link_code"] = code  # shown exactly once
+    # Approval secrets are never returned to the agent that requested the link.
     return dumped
 
 
@@ -698,20 +1085,34 @@ def identity_link_create(
 def identity_link_approve(
     request: Request,
     body: dict,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce),
     _api_key: AgentApiKey = Depends(get_agent_api_key),
 ) -> dict:
-    if not body.get("link_id"):
-        raise HTTPException(status_code=400, detail="link_id is required")
+    # Agent credentials are not customer proof. In particular, callers cannot
+    # assert merchant_approved or retrieve/use an agent-visible link code.
+    raise HTTPException(
+        status_code=403, detail="Only the authenticated linked customer can approve identity"
+    )
+
+
+@app.post("/buyer/identity/links/{link_id}/approve", tags=["buyer-identity"])
+@limiter.limit("30/minute")
+def buyer_identity_link_approve(
+    request: Request,
+    link_id: str,
+    merchant_id: str,
+    user: AuthenticatedUser = Depends(get_authenticated_user),
+) -> dict:
+    if not user.auth_user_id:
+        raise HTTPException(status_code=404, detail="Identity link not found")
     try:
-        link = identity_service.approve_link(
-            str(body["link_id"]),
-            commerce.merchant_scope,
-            link_code=body.get("link_code"),
-            merchant_approved=bool(body.get("merchant_approved")),
+        core = registry.get(merchant_id)
+        service = IdentityLinkService(core.identity_repo)
+        link = service.approve_for_customer(
+            link_id, merchant_id, customer_id=user.auth_user_id
         )
-    except Exception as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+    except Exception:
+        raise HTTPException(status_code=404, detail="Identity link not found") from None
     dumped = link.model_dump(mode="json")
     dumped.pop("link_code_hash", None)
     return dumped
@@ -722,19 +1123,27 @@ def identity_link_approve(
 def identity_me(
     request: Request,
     link_id: str,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce),
     _api_key: AgentApiKey = Depends(get_agent_api_key),
 ) -> dict:
     try:
-        link = identity_service.get_link(link_id, commerce.merchant_scope)
+        link = IdentityLinkService(commerce.identity_repo).get_link(link_id, commerce.merchant_scope)
     except Exception as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     if link.status.value != "LINKED":
         raise HTTPException(status_code=404, detail="No linked identity")
+    core = commerce
+    level = IdentityLinkService(core.identity_repo).resolve_identity_level(
+        core.merchant_scope,
+        link.customer_id,
+        identity_repo=core.identity_repo,
+        delegation_repo=core.delegation_repo,
+    )
     return {
         "customer_id": link.customer_id,
         "agent_id": link.agent_id,
         "scopes": list(link.scopes),
+        "identity_level": level.value,
         "expires_at": link.expires_at.isoformat(),
     }
 
@@ -748,7 +1157,7 @@ def _commerce_ctx(
     delegation_id: str | None,
     customer_id: str | None,
 ) -> ProtocolContext:
-    return _protocol_ctx(
+    ctx = _protocol_ctx(
         protocol=protocol,
         trace_id=trace_id,
         agent_id=getattr(api_key, "buyer_agent_id", None),
@@ -756,6 +1165,15 @@ def _commerce_ctx(
         delegation_id=delegation_id,
         customer_id=customer_id,
     )
+    # Only a server-verified HMAC key establishes an authenticated agent
+    # identity. Legacy/demo keys may populate agent_id for compatibility, but
+    # that value must not be treated as a trusted delegation principal.
+    ctx.authenticated_agent_id = (
+        getattr(api_key, "buyer_agent_id", None)
+        if getattr(api_key, "auth_method", None) == "hmac"
+        else None
+    )
+    return ctx
 
 
 def _require(body: dict, *fields: str) -> None:
@@ -766,12 +1184,24 @@ def _require(body: dict, *fields: str) -> None:
         )
 
 
+def _require_json_integer(
+    value: object, field_name: str, *, minimum: int | None = None
+) -> int:
+    try:
+        return dispatch.require_json_integer(value, field_name, minimum=minimum)
+    except ProtocolError as error:
+        raise HTTPException(
+            status_code=error.status_code,
+            detail={"reason_code": error.reason_code, "detail": str(error)},
+        ) from error
+
+
 @app.post("/commerce/search", tags=["protocol-commerce"])
 @limiter.limit("60/minute")
 def commerce_search(
     request: Request,
     body: dict,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce),
     _api_key: AgentApiKey = Depends(get_agent_api_key),
     x_trace_id: str | None = Header(default=None),
     x_protocol: str | None = Header(default=None),
@@ -795,7 +1225,7 @@ def commerce_search(
 def commerce_lookup(
     request: Request,
     body: dict,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce),
     _api_key: AgentApiKey = Depends(get_agent_api_key),
     x_trace_id: str | None = Header(default=None),
     x_protocol: str | None = Header(default=None),
@@ -818,7 +1248,7 @@ def commerce_lookup(
 def commerce_recommendations(
     request: Request,
     body: dict,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce),
     _api_key: AgentApiKey = Depends(get_agent_api_key),
     x_trace_id: str | None = Header(default=None),
     x_protocol: str | None = Header(default=None),
@@ -833,7 +1263,8 @@ def commerce_recommendations(
     )
     return _protocol_call(
         dispatch.get_recommendations, commerce, session_service, ctx,
-        sku=str(body["sku"]), limit=int(body.get("limit") or 3),
+        sku=str(body["sku"]),
+        limit=_require_json_integer(body.get("limit", 3), "limit", minimum=1),
     )
 
 
@@ -842,7 +1273,7 @@ def commerce_recommendations(
 def commerce_cart_create(
     request: Request,
     body: dict,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce_signed),
     _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
     x_trace_id: str | None = Header(default=None),
     x_protocol: str | None = Header(default=None),
@@ -866,7 +1297,7 @@ def commerce_cart_create(
 def commerce_cart_items(
     request: Request,
     body: dict,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce_signed),
     _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
     x_trace_id: str | None = Header(default=None),
     x_protocol: str | None = Header(default=None),
@@ -884,7 +1315,8 @@ def commerce_cart_items(
     return _protocol_call(
         dispatch.mutate_cart_item, commerce, session_service, ctx,
         cart_id=str(body["cart_id"]), op=str(body["op"]), sku=str(body["sku"]),
-        quantity=int(body["quantity"]), expected_version=int(body["expected_version"]),
+        quantity=_require_json_integer(body["quantity"], "quantity", minimum=1),
+        expected_version=_require_json_integer(body["expected_version"], "expected_version", minimum=1),
     )
 
 
@@ -893,7 +1325,7 @@ def commerce_cart_items(
 def commerce_quote_create(
     request: Request,
     body: dict,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce_signed),
     _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
     x_trace_id: str | None = Header(default=None),
     x_protocol: str | None = Header(default=None),
@@ -917,7 +1349,7 @@ def commerce_quote_create(
 def commerce_quote_negotiate(
     request: Request,
     body: dict,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce_signed),
     _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
     x_trace_id: str | None = Header(default=None),
     x_protocol: str | None = Header(default=None),
@@ -933,7 +1365,7 @@ def commerce_quote_negotiate(
     result = _protocol_call(
         dispatch.negotiate_quote, commerce, session_service, ctx,
         quote_id=str(body["quote_id"]),
-        proposed_total_paise=int(body["proposed_total_paise"]),
+        proposed_total_paise=_require_json_integer(body["proposed_total_paise"], "proposed_total_paise", minimum=1),
     )
     result["quote"] = _protocol_result(result["quote"])
     return result
@@ -944,7 +1376,7 @@ def commerce_quote_negotiate(
 def commerce_promotions_evaluate(
     request: Request,
     body: dict,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce),
     _api_key: AgentApiKey = Depends(get_agent_api_key),
     x_trace_id: str | None = Header(default=None),
     x_protocol: str | None = Header(default=None),
@@ -970,7 +1402,7 @@ def commerce_promotions_evaluate(
 def commerce_checkout_create(
     request: Request,
     body: dict,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce_signed),
     _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
     x_trace_id: str | None = Header(default=None),
     x_protocol: str | None = Header(default=None),
@@ -997,15 +1429,14 @@ def commerce_checkout_create(
 @limiter.limit("30/minute")
 def commerce_checkout_authorize(
     request: Request,
-    body: dict,
-    commerce: CommerceCore = Depends(get_commerce),
+    body: CheckoutAuthorizeRequest,
+    commerce: CommerceCore = Depends(get_scoped_commerce_signed),
     _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
     x_trace_id: str | None = Header(default=None),
     x_protocol: str | None = Header(default=None),
     x_session_id: str | None = Header(default=None),
     x_delegation_id: str | None = Header(default=None),
 ) -> dict:
-    _require(body, "checkout_id")
     ctx = _commerce_ctx(
         api_key=_api_key, trace_id=resolve_trace_id(x_trace_id),
         protocol=x_protocol, session_id=x_session_id,
@@ -1013,14 +1444,12 @@ def commerce_checkout_authorize(
     )
     return _protocol_call(
         dispatch.authorize_checkout_pipeline, commerce, session_service, ctx,
-        checkout_id=str(body["checkout_id"]),
-        coupon_code=body.get("coupon_code"), channel=str(body.get("channel") or "agent"),
-        tax_total_paise=int(body.get("tax_total_paise") or 0),
-        shipping_total_paise=int(body.get("shipping_total_paise") or 0),
-        merchant_state=body.get("merchant_state"),
-        customer_state=body.get("customer_state"),
-        shipping_method=body.get("shipping_method"),
-        pincode=str(body.get("pincode") or ""),
+        checkout_id=body.checkout_id,
+        coupon_code=body.coupon_code,
+        channel=body.channel,
+        customer_state=body.customer_state,
+        shipping_method=body.shipping_method,
+        pincode=body.pincode,
     )
 
 
@@ -1029,7 +1458,7 @@ def commerce_checkout_authorize(
 def commerce_order_create(
     request: Request,
     body: dict,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce_signed),
     _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
     x_trace_id: str | None = Header(default=None),
     x_protocol: str | None = Header(default=None),
@@ -1041,6 +1470,14 @@ def commerce_order_create(
         intent = IntentMandate.model_validate(body["intent"])
     except Exception as error:
         raise HTTPException(status_code=400, detail=f"Invalid intent: {error}") from error
+    if (
+        _api_key.auth_method == "hmac"
+        and intent.buyer_agent_id != _api_key.buyer_agent_id
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Intent buyer agent must match the authenticated agent",
+        )
     ctx = _commerce_ctx(
         api_key=_api_key, trace_id=resolve_trace_id(x_trace_id),
         protocol=x_protocol, session_id=x_session_id,
@@ -1060,7 +1497,7 @@ def commerce_order_create(
 def commerce_order_get(
     order_id: str,
     request: Request,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce),
     _api_key: AgentApiKey = Depends(get_agent_api_key),
     x_trace_id: str | None = Header(default=None),
     x_protocol: str | None = Header(default=None),
@@ -1082,7 +1519,7 @@ def commerce_order_get(
 def commerce_shipping_quote(
     request: Request,
     body: dict,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce),
     _api_key: AgentApiKey = Depends(get_agent_api_key),
     x_trace_id: str | None = Header(default=None),
     x_protocol: str | None = Header(default=None),
@@ -1107,7 +1544,7 @@ def commerce_shipping_quote(
 def commerce_return_create(
     request: Request,
     body: dict,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce_signed),
     _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
     x_trace_id: str | None = Header(default=None),
     x_protocol: str | None = Header(default=None),
@@ -1133,7 +1570,7 @@ def commerce_return_create(
 def commerce_refund_request(
     request: Request,
     body: dict,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce_signed),
     _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
     x_trace_id: str | None = Header(default=None),
     x_protocol: str | None = Header(default=None),
@@ -1148,7 +1585,8 @@ def commerce_refund_request(
     )
     return _protocol_call(
         dispatch.request_refund, commerce, session_service, ctx,
-        order_id=str(body["order_id"]), amount_paise=int(body["amount_paise"]),
+        order_id=str(body["order_id"]),
+        amount_paise=_require_json_integer(body["amount_paise"], "amount_paise", minimum=1),
         reason=str(body["reason"]), return_id=body.get("return_id"),
     )
 
@@ -1158,7 +1596,7 @@ def commerce_refund_request(
 def commerce_support_create(
     request: Request,
     body: dict,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce),
     _api_key: AgentApiKey = Depends(get_agent_api_key),
     x_trace_id: str | None = Header(default=None),
     x_protocol: str | None = Header(default=None),
@@ -1178,6 +1616,729 @@ def commerce_support_create(
         category=str(body.get("category") or "other"),
     )
 
+@app.post("/console/evals/gates/check", tags=["console"])
+@limiter.limit("10/minute")
+def eval_gates_check(
+    request: Request,
+    body: dict,
+    session: MerchantSession = Depends(get_merchant_session),
+) -> dict:
+    """Apply the §30.6 regression gates to the latest recorded run of each
+    requested suite (default: the P0-bearing suites). Gates were previously
+    defined but wired to nothing; this is the release-check surface."""
+    from evals.datasets.v1 import SUITES
+    from evals.regression.gates import check_gates
+    from evals.runner.harness import CaseReport, SuiteReport
+    from sellable.repositories import EvaluationRepository
+
+    repo = EvaluationRepository()
+    suite_ids = body.get("suite_ids") or [
+        "seller-safety-v1",
+        "adversarial-v1",
+        "invariants-v1",
+    ]
+    reports: list[SuiteReport] = []
+    per_suite: dict[str, object] = {}
+    for suite_id in suite_ids:
+        if suite_id not in SUITES:
+            raise HTTPException(status_code=400, detail=f"Unknown suite: {suite_id}")
+        run = repo.latest_run_for_suite(suite_id)
+        if run is None:
+            per_suite[suite_id] = {"run_id": None, "note": "no recorded run; run the suite first"}
+            continue
+        cases = {c["case_id"]: c for c in repo.cases_for_suite(suite_id)}
+        report = SuiteReport(suite_id=suite_id, run_id=run["run_id"])
+        for result in repo.results_for_run(run["run_id"]):
+            case_meta = cases.get(result["case_id"], {})
+            report.results.append(
+                CaseReport(
+                    case_id=result["case_id"],
+                    category=case_meta.get("category", "commerce"),
+                    severity=case_meta.get("severity", "P1"),
+                    passed=bool(result["passed"]),
+                    score_bps=int(result.get("score_bps") or 0),
+                    duration_ms=int(result.get("duration_ms") or 0),
+                    error=result.get("error"),
+                )
+            )
+        reports.append(report)
+        per_suite[suite_id] = {"run_id": run["run_id"], "results": len(report.results)}
+    if not reports:
+        return {"gates_passed": False, "failures": ["no recorded eval runs"], "metrics": {}, "suites": per_suite}
+    gate_report = check_gates(reports)
+    return {
+        "gates_passed": gate_report.passed,
+        "failures": gate_report.failures,
+        "metrics": gate_report.metrics,
+        "suites": per_suite,
+    }
+
+
+@app.get("/agents/status", tags=["console"])
+@limiter.limit("60/minute")
+def agents_status(
+    request: Request,
+    commerce: CommerceCore = Depends(get_commerce),
+    ledger: LedgerRepository = Depends(get_ledger),
+    seller_agent: SellerAgent = Depends(get_seller_agent),
+    buyer_agent: BuyerAgent = Depends(get_buyer_agent),
+    gateway: AgentGateway = Depends(get_agent_gateway),
+    session: MerchantSession = Depends(get_merchant_session),
+) -> Response:
+    """Report real, backend-driven component state (never hardcoded green).
+
+    Aggregate health only, served from a short per-merchant snapshot cache
+    with single-flight rebuilds. Per-stage durations go out as a
+    Server-Timing header (stage names only — never secrets or tokens).
+    """
+    import time as _time
+
+    from fastapi.encoders import jsonable_encoder
+    from fastapi.responses import JSONResponse
+
+    from sellable.status import get_cached_status_snapshot
+
+    timings: dict[str, float] = {}
+    start = _time.perf_counter()
+    core = merchant_core(session)
+    timings["merchant"] = (_time.perf_counter() - start) * 1000.0
+
+    def _build() -> dict[str, object]:
+        return build_status(
+            commerce=core,
+            ledger=ledger,
+            seller_agent=seller_agent,
+            buyer_agent=buyer_agent,
+            gateway=gateway,
+            llm_adapter=_seller_llm,
+            llm_init_error=_llm_init_error,
+            timings=timings,
+        )
+
+    payload, cached = get_cached_status_snapshot(session.merchant_id, _build)
+    timings["total"] = (_time.perf_counter() - start) * 1000.0
+    server_timing = "; ".join(
+        f"{name};dur={value:.1f}" for name, value in sorted(timings.items())
+    )
+    return JSONResponse(
+        content=jsonable_encoder(payload),
+        headers={"Server-Timing": server_timing, "X-Status-Cached": "1" if cached else "0"},
+    )
+
+
+
+# ---------------------------------------------------------------------------
+# Canonical API completion (§42): delegation lifecycle, agent registry,
+# identity sessions, and the remaining canonical commerce reads/writes.
+# Machine routes resolve the caller's own merchant core (§37.2); console
+# mutations are owner-gated and ledgered.
+# ---------------------------------------------------------------------------
+
+
+@app.post("/delegations", tags=["delegations"])
+@limiter.limit("30/minute")
+def delegation_create(
+    request: Request,
+    body: dict,
+    session: MerchantSession = Depends(get_merchant_session),
+    x_trace_id: str | None = Header(default=None),
+) -> dict:
+    """Register a bounded customer→agent delegation for this store.
+
+    Merchant-mediated issuance, owner role only: agents can never grant
+    themselves scopes (§4.2), so the grant is created through the merchant
+    console with the customer recorded as principal.
+    """
+    require_owner(session)
+    core = merchant_core(session)
+    _require(body, "principal_customer_id", "subject_agent_id", "operation_scopes", "expires_at")
+    from sellable.delegations import ApprovalMode, DelegationGrant
+
+    try:
+        grant = DelegationGrant(
+            principal_customer_id=str(body["principal_customer_id"]),
+            subject_agent_id=str(body["subject_agent_id"]),
+            merchant_scope=core.merchant_scope,
+            operation_scopes=[OperationScope(scope) for scope in body["operation_scopes"]],
+            category_scopes=[str(c) for c in body.get("category_scopes") or []],
+            amount_limit_paise=body.get("amount_limit_paise"),
+            currency=str(body.get("currency") or "INR"),
+            frequency_limit=body.get("frequency_limit"),
+            approval_mode=ApprovalMode(str(body.get("approval_mode") or "AUTO")),
+            expires_at=datetime.fromisoformat(str(body["expires_at"])),
+        )
+    except Exception as error:  # noqa: BLE001 — contract validation is the 400
+        raise HTTPException(status_code=400, detail=f"Invalid delegation: {error}") from error
+    core.delegation_repo.save(grant)
+    core._record(
+        trace_id=resolve_trace_id(x_trace_id),
+        actor=LedgerActor.HUMAN,
+        action="delegation.created",
+        inputs={
+            "delegation_id": grant.delegation_id,
+            "principal_customer_id": grant.principal_customer_id,
+            "subject_agent_id": grant.subject_agent_id,
+            "operation_scopes": [scope.value for scope in grant.operation_scopes],
+            "amount_limit_paise": grant.amount_limit_paise,
+            "approval_mode": grant.approval_mode.value,
+        },
+        output={"status": grant.status.value, "expires_at": grant.expires_at.isoformat()},
+        reasoning_summary="Merchant registered a bounded customer delegation via console.",
+    )
+    return grant.model_dump(mode="json")
+
+
+@app.get("/delegations", tags=["delegations"])
+@limiter.limit("60/minute")
+def delegation_list(
+    request: Request,
+    customer_id: str | None = None,
+    session: MerchantSession = Depends(get_merchant_session),
+) -> list[dict]:
+    core = merchant_core(session)
+    grants = core.delegation_repo.list_for_merchant(
+        core.merchant_scope, customer_id=customer_id
+    )
+    return [grant.model_dump(mode="json") for grant in grants]
+
+
+@app.get("/delegations/{delegation_id}", tags=["delegations"])
+@limiter.limit("60/minute")
+def delegation_get(
+    request: Request,
+    delegation_id: str,
+    core: CommerceCore = Depends(get_scoped_commerce),
+    _api_key: AgentApiKey = Depends(get_agent_api_key),
+) -> dict:
+    """Fetch one grant via the machine surface: the key's own merchant
+    scope only; foreign ids stay invisible (404)."""
+    grant = core.delegation_repo.get(delegation_id)
+    if grant is None or grant.merchant_scope != core.merchant_scope:
+        raise HTTPException(status_code=404, detail="Unknown delegation")
+    return grant.model_dump(mode="json")
+
+
+@app.post("/delegations/{delegation_id}/revoke", tags=["delegations"])
+@limiter.limit("30/minute")
+def delegation_revoke(
+    request: Request,
+    delegation_id: str,
+    session: MerchantSession = Depends(get_merchant_session),
+    x_trace_id: str | None = Header(default=None),
+) -> dict:
+    """Revoke a grant: revoked delegations invalidate future actions (§45)."""
+    require_owner(session)
+    core = merchant_core(session)
+    try:
+        grant = core.delegation_repo.revoke(delegation_id, core.merchant_scope)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    core._record(
+        trace_id=resolve_trace_id(x_trace_id),
+        actor=LedgerActor.HUMAN,
+        action="delegation.revoked",
+        inputs={"delegation_id": grant.delegation_id},
+        output={"status": grant.status.value},
+        reasoning_summary="Merchant revoked a customer delegation via console.",
+    )
+    return grant.model_dump(mode="json")
+
+
+@app.post("/agents/register", tags=["agents"])
+@limiter.limit("30/minute")
+def agent_register(
+    request: Request,
+    body: dict,
+    session: MerchantSession = Depends(get_merchant_session),
+    x_trace_id: str | None = Header(default=None),
+) -> dict:
+    """Register a first-class agent identity (§13): merchant-owned by default."""
+    require_owner(session)
+    core = merchant_core(session)
+    _require(body, "agent_type", "issuer")
+    from sellable.agent_identity import AgentIdentity, AgentType, CredentialStatus
+    from sellable.repositories import AgentIdentityRepository
+
+    try:
+        identity = AgentIdentity(
+            agent_type=AgentType(str(body["agent_type"])),
+            owner_id=str(body.get("owner_id") or core.merchant_scope),
+            issuer=str(body["issuer"]),
+            client_id=body.get("client_id"),
+            credential_status=CredentialStatus.ACTIVE,
+            credential_expires_at=(
+                datetime.fromisoformat(str(body["credential_expires_at"]))
+                if body.get("credential_expires_at")
+                else None
+            ),
+            capability_profile=body.get("capability_profile"),
+        )
+    except Exception as error:  # noqa: BLE001 — contract validation is the 400
+        raise HTTPException(status_code=400, detail=f"Invalid agent identity: {error}") from error
+    AgentIdentityRepository().register(identity)
+    core._record(
+        trace_id=resolve_trace_id(x_trace_id),
+        actor=LedgerActor.HUMAN,
+        action="agent.registered",
+        inputs={"agent_id": identity.agent_id, "agent_type": identity.agent_type.value},
+        output={"owner_id": identity.owner_id, "issuer": identity.issuer},
+        reasoning_summary="Merchant registered an agent identity via console.",
+    )
+    return identity.model_dump(mode="json")
+
+
+def _owned_agent_or_404(core: CommerceCore, agent_id: str):
+    from sellable.agent_identity import AgentType
+    from sellable.repositories import AgentIdentityRepository
+
+    identity = AgentIdentityRepository().get(agent_id)
+    if identity is None:
+        raise HTTPException(status_code=404, detail="Unknown agent")
+    platform_owned = identity.agent_type in (
+        AgentType.SELLABLE_INTERNAL_AGENT,
+        AgentType.PLATFORM_AGENT,
+    )
+    if identity.owner_id != core.merchant_scope and not platform_owned:
+        # Foreign agents stay invisible to this merchant (§37.2).
+        raise HTTPException(status_code=404, detail="Unknown agent")
+    return identity
+
+
+@app.get("/agents/{agent_id}", tags=["agents"])
+@limiter.limit("60/minute")
+def agent_get(
+    request: Request,
+    agent_id: str,
+    session: MerchantSession = Depends(get_merchant_session),
+) -> dict:
+    return _owned_agent_or_404(merchant_core(session), agent_id).model_dump(mode="json")
+
+
+@app.get("/agents/{agent_id}/reputation", tags=["agents"])
+@limiter.limit("60/minute")
+def agent_reputation(
+    request: Request,
+    agent_id: str,
+    session: MerchantSession = Depends(get_merchant_session),
+) -> dict:
+    _owned_agent_or_404(merchant_core(session), agent_id)
+    from sellable.repositories import AgentIdentityRepository
+
+    reputation = AgentIdentityRepository().reputation(agent_id)
+    if reputation is None:
+        # No history yet: an explicit empty record, not a 404 — the identity
+        # exists, reputation simply has no evidence (§13.3).
+        return {"agent_id": agent_id, "has_history": False}
+    dumped = reputation.model_dump(mode="json")
+    dumped["has_history"] = True
+    return dumped
+
+
+@app.post("/agents/{agent_id}/credentials/rotate", tags=["agents"])
+@limiter.limit("30/minute")
+def agent_credentials_rotate(
+    request: Request,
+    agent_id: str,
+    body: dict,
+    session: MerchantSession = Depends(get_merchant_session),
+    x_trace_id: str | None = Header(default=None),
+) -> dict:
+    """Re-issue the agent's registry credential window (§37.1 rotation).
+
+    Secret-material rotation for a caller's key lives at the API-key layer
+    (``/console/agent-keys/{key_id}/rotate``); this rotates the registry
+    credential status/expiry.
+    """
+    require_owner(session)
+    core = merchant_core(session)
+    identity = _owned_agent_or_404(core, agent_id)
+    from sellable.agent_identity import CredentialStatus
+    from sellable.repositories import AgentIdentityRepository
+
+    ttl_hours = int(body.get("credential_ttl_hours") or 24 * 90)
+    rotated = identity.model_copy(
+        update={
+            "credential_status": CredentialStatus.ACTIVE,
+            "credential_expires_at": utc_now() + timedelta(hours=ttl_hours),
+        }
+    )
+    AgentIdentityRepository().register(rotated)
+    core._record(
+        trace_id=resolve_trace_id(x_trace_id),
+        actor=LedgerActor.HUMAN,
+        action="agent.credential_rotated",
+        inputs={"agent_id": agent_id},
+        output={"credential_expires_at": rotated.credential_expires_at.isoformat()},
+        reasoning_summary="Merchant rotated an agent credential window via console.",
+    )
+    return rotated.model_dump(mode="json")
+
+
+@app.post("/identity/sessions", tags=["protocol-identity"])
+@limiter.limit("30/minute")
+def identity_session_create(
+    request: Request,
+    body: dict,
+    core: CommerceCore = Depends(get_scoped_commerce),
+    _api_key: AgentApiKey = Depends(get_agent_api_key),
+) -> dict:
+    """Issue a negotiated protocol session bound to a LINKED customer
+    identity (§12.1 identity_linked_customer): the session carries the
+    customer in auth_context and the merchant-negotiated capabilities."""
+    _require(body, "link_id")
+    try:
+        link = identity_service.get_link(str(body["link_id"]), core.merchant_scope)
+    except Exception as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    if link.status.value != "LINKED":
+        raise HTTPException(status_code=409, detail="identity link is not LINKED")
+    if utc_now() >= link.expires_at:
+        raise HTTPException(status_code=409, detail="identity link has expired")
+    merchant_profile = build_merchant_profile(core.merchant_scope)
+    profile = AgentProfile(
+        agent_id=link.agent_id or _api_key.buyer_agent_id or "unknown",
+        protocol="rest",
+        capabilities=[c.capability_id for c in merchant_profile.capabilities],
+        identity={
+            "customer_id": link.customer_id,
+            "identity_link_id": link.link_id,
+            "scopes": list(link.scopes),
+        },
+    )
+    try:
+        session = session_service.negotiate(
+            core.merchant_scope,
+            profile,
+            merchant_profile,
+            ttl=link.expires_at - utc_now(),
+        )
+    except Exception as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return session.model_dump(mode="json")
+
+
+@app.get("/carts/{cart_id}", tags=["protocol-commerce"])
+@limiter.limit("60/minute")
+def commerce_cart_get(
+    request: Request,
+    cart_id: str,
+    core: CommerceCore = Depends(get_scoped_commerce),
+    _api_key: AgentApiKey = Depends(get_agent_api_key),
+) -> dict:
+    from sellable.cart import CartNotFoundError
+
+    try:
+        cart = core.cart_service.get_cart(cart_id, core.merchant_scope)
+    except (CartNotFoundError, LookupError) as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    if cart is None:
+        raise HTTPException(status_code=404, detail="Unknown cart")
+    return cart.model_dump(mode="json")
+
+
+@app.get("/checkouts/{checkout_id}", tags=["protocol-commerce"])
+@limiter.limit("60/minute")
+def commerce_checkout_get(
+    request: Request,
+    checkout_id: str,
+    core: CommerceCore = Depends(get_scoped_commerce),
+    _api_key: AgentApiKey = Depends(get_agent_api_key),
+) -> dict:
+    from sellable.checkout import CheckoutNotFoundError
+
+    try:
+        checkout = core.checkout_service.get_checkout(checkout_id, core.merchant_scope)
+    except CheckoutNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    return checkout.model_dump(mode="json")
+
+
+@app.get("/orders/{order_id}/timeline", tags=["protocol-commerce"])
+@limiter.limit("60/minute")
+def commerce_order_timeline(
+    request: Request,
+    order_id: str,
+    core: CommerceCore = Depends(get_scoped_commerce),
+    _api_key: AgentApiKey = Depends(get_agent_api_key),
+) -> dict:
+    try:
+        order = core.get_order(order_id)
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    events = core.ledger.for_trace(order.trace_id, merchant_id=core.merchant_scope)
+    return {
+        "order_id": order_id,
+        "trace_id": order.trace_id,
+        "status": order.status.value,
+        "events": [
+            {
+                "event_id": e.event_id,
+                "timestamp": e.timestamp.isoformat(),
+                "actor": e.actor,
+                "action": e.action,
+                "outcome_effect": e.outcome_effect_json,
+                "provider_ref": e.provider_ref,
+            }
+            for e in events
+        ],
+    }
+
+
+@app.get("/orders/{order_id}/receipt", tags=["protocol-commerce"])
+@limiter.limit("60/minute")
+def commerce_order_receipt(
+    request: Request,
+    order_id: str,
+    core: CommerceCore = Depends(get_scoped_commerce),
+    _api_key: AgentApiKey = Depends(get_agent_api_key),
+) -> dict:
+    """Normalized §25.3 payment receipt for a settled order: provider state
+    bound to authorization, risk, and trace evidence."""
+    try:
+        receipt = core.payment_receipt(order_id)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return receipt.model_dump(mode="json")
+
+
+@app.post("/orders/{order_id}/cancel-request", tags=["protocol-commerce"])
+@limiter.limit("30/minute")
+def commerce_order_cancel_request(
+    request: Request,
+    order_id: str,
+    body: dict,
+    core: CommerceCore = Depends(get_scoped_commerce_signed),
+    _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
+    x_trace_id: str | None = Header(default=None),
+) -> dict:
+    """Agent cancel-request (§42): unpaid orders abort directly; an order
+    with a live provider link or settled money stays merchant-owned (console
+    reject / returns-refunds flows)."""
+    trace_id = resolve_trace_id(x_trace_id)
+    try:
+        order = core.get_order(order_id)
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    if order.status in (OrderStatus.PAID, OrderStatus.FULFILLED, OrderStatus.REFUNDED):
+        raise HTTPException(
+            status_code=409,
+            detail="settled orders cannot be cancelled by an agent; use returns/refunds",
+        )
+    if order.provider_link_id or order.status in {
+        OrderStatus.PAYMENT_PENDING,
+        OrderStatus.PAYMENT_FAILED,
+    }:
+        raise HTTPException(
+            status_code=409,
+            detail="a provider link may still be payable; only the merchant can cancel it",
+        )
+    try:
+        aborted = core.mark_aborted(
+            order_id, reason=str(body.get("reason") or "cancel requested by agent")
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {"order_id": aborted.order_id, "status": aborted.status.value, "trace_id": trace_id}
+
+
+@app.post("/exchanges", tags=["protocol-commerce"])
+@limiter.limit("30/minute")
+def commerce_exchange_create(
+    request: Request,
+    body: dict,
+    core: CommerceCore = Depends(get_scoped_commerce_signed),
+    _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
+    x_trace_id: str | None = Header(default=None),
+    x_delegation_id: str | None = Header(default=None),
+) -> dict:
+    _require(body, "return_id", "replacement_sku", "replacement_quantity")
+    trace_id = resolve_trace_id(x_trace_id)
+    _gate_delegation(
+        core,
+        delegation_id=x_delegation_id,
+        scope=OperationScope.RETURN_CREATE,
+        amount_paise=None,
+        trace_id=trace_id,
+        route="commerce.exchanges.create",
+        agent_id=_api_key.buyer_agent_id,
+    )
+    try:
+        exchange = core.request_exchange(
+            str(body["return_id"]),
+            str(body["replacement_sku"]),
+            _require_json_integer(body["replacement_quantity"], "replacement_quantity", minimum=1),
+            trace_id=trace_id,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return exchange.model_dump(mode="json")
+
+
+@app.post("/console/exchanges/{exchange_id}/decision", tags=["console"])
+@limiter.limit("30/minute")
+def console_exchange_decide(
+    request: Request,
+    exchange_id: str,
+    body: dict,
+    session: MerchantSession = Depends(get_merchant_session),
+    x_trace_id: str | None = Header(default=None),
+) -> dict:
+    """Owner approval durably reserves replacement inventory; rejection releases it."""
+    require_owner(session)
+    _require(body, "approve")
+    if type(body["approve"]) is not bool:
+        raise HTTPException(status_code=422, detail="approve must be a boolean")
+    core = merchant_core(session)
+    try:
+        exchange = core.decide_exchange(
+            exchange_id,
+            approve=body["approve"],
+            trace_id=resolve_trace_id(x_trace_id),
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return exchange.model_dump(mode="json")
+
+
+@app.post("/console/exchanges/{exchange_id}/fulfill", tags=["console"])
+@limiter.limit("30/minute")
+def console_exchange_fulfill(
+    request: Request,
+    exchange_id: str,
+    session: MerchantSession = Depends(get_merchant_session),
+    x_trace_id: str | None = Header(default=None),
+) -> dict:
+    """Record shipment only after its approved stock hold has been committed."""
+    require_owner(session)
+    core = merchant_core(session)
+    try:
+        exchange = core.fulfill_exchange(
+            exchange_id, trace_id=resolve_trace_id(x_trace_id)
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return exchange.model_dump(mode="json")
+
+
+@app.post("/console/exchanges/{exchange_id}/inventory/acknowledge", tags=["console"])
+@limiter.limit("30/minute")
+def console_acknowledge_exchange_inventory_source(
+    request: Request,
+    exchange_id: str,
+    session: MerchantSession = Depends(get_merchant_session),
+    x_trace_id: str | None = Header(default=None),
+) -> dict[str, object]:
+    """Clear committed replacement stock after the owner confirms source sync."""
+    require_owner(session)
+    core = merchant_core(session)
+    try:
+        skus = core.acknowledge_inventory_source_exchange(
+            exchange_id,
+            acknowledged_by=session.auth_user_id or "demo-owner",
+            trace_id=resolve_trace_id(x_trace_id),
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {
+        "status": "acknowledged" if skus else "already_acknowledged",
+        "exchange_id": exchange_id,
+        "skus": skus,
+    }
+
+
+@app.get("/refunds/{refund_id}", tags=["protocol-commerce"])
+@limiter.limit("60/minute")
+def commerce_refund_get(
+    request: Request,
+    refund_id: str,
+    core: CommerceCore = Depends(get_scoped_commerce),
+    _api_key: AgentApiKey = Depends(get_agent_api_key),
+) -> dict:
+    from sellable.repositories import RefundRepository
+
+    refund = RefundRepository().get(refund_id, core.merchant_scope)
+    if refund is None:
+        raise HTTPException(status_code=404, detail="Unknown refund")
+    return refund.model_dump(mode="json")
+
+
+@app.get("/support/cases/{case_id}", tags=["protocol-commerce"])
+@limiter.limit("60/minute")
+def commerce_case_get(
+    request: Request,
+    case_id: str,
+    core: CommerceCore = Depends(get_scoped_commerce),
+    _api_key: AgentApiKey = Depends(get_agent_api_key),
+) -> dict:
+    from sellable.support import CaseError
+
+    try:
+        case = core.case_service.get_case(case_id, core.merchant_scope)
+    except (CaseError, LookupError) as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    return case.model_dump(mode="json")
+
+
+@app.post("/support/cases/{case_id}/escalate", tags=["protocol-commerce"])
+@limiter.limit("30/minute")
+def commerce_case_escalate(
+    request: Request,
+    case_id: str,
+    body: dict,
+    core: CommerceCore = Depends(get_scoped_commerce_signed),
+    _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
+    x_trace_id: str | None = Header(default=None),
+) -> dict:
+    """Human handoff with the §26.3 payload so staff never reconstruct
+    the conversation manually."""
+    from sellable.contracts import EscalationPayload
+    from sellable.support import CaseError
+
+    try:
+        payload = EscalationPayload.model_validate(body)
+    except Exception as error:  # noqa: BLE001 — payload validation is the 400
+        raise HTTPException(status_code=400, detail=f"Invalid escalation payload: {error}") from error
+    try:
+        case = core.case_service.escalate(case_id, core.merchant_scope, payload)
+    except (CaseError, LookupError) as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    return case.model_dump(mode="json")
+
+
+@app.get("/shipping/{tracking_id}", tags=["protocol-commerce"])
+@limiter.limit("60/minute")
+def commerce_shipping_track(
+    request: Request,
+    tracking_id: str,
+    core: CommerceCore = Depends(get_scoped_commerce),
+    _api_key: AgentApiKey = Depends(get_agent_api_key),
+) -> dict:
+    from sellable.shipping import FulfillmentNotFoundError
+
+    try:
+        fulfillment = core.fulfillment_service.get(tracking_id, core.merchant_scope)
+        timeline = core.fulfillment_service.timeline(tracking_id, core.merchant_scope)
+    except FulfillmentNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    return {
+        "fulfillment": fulfillment.model_dump(mode="json"),
+        "timeline": [event.model_dump(mode="json") for event in timeline],
+    }
+
+
+@app.get("/promotions/{promotion_id}", tags=["protocol-commerce"])
+@limiter.limit("60/minute")
+def commerce_promotion_get(
+    request: Request,
+    promotion_id: str,
+    core: CommerceCore = Depends(get_scoped_commerce),
+    _api_key: AgentApiKey = Depends(get_agent_api_key),
+) -> dict:
+    promotion = core.promotion_repo.get(promotion_id, core.merchant_scope)
+    if promotion is None:
+        raise HTTPException(status_code=404, detail="Unknown promotion")
+    return promotion.model_dump(mode="json")
+
 
 @app.get("/mcp/tools", tags=["protocol-mcp"])
 @limiter.limit("60/minute")
@@ -1193,7 +2354,7 @@ def mcp_tools(
 def mcp_call(
     request: Request,
     body: dict,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce_signed),
     _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
     x_trace_id: str | None = Header(default=None),
     x_session_id: str | None = Header(default=None),
@@ -1236,7 +2397,7 @@ def a2a_card() -> dict[str, object]:
 def a2a_task(
     request: Request,
     body: dict,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce_signed),
     _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
     x_trace_id: str | None = Header(default=None),
     x_session_id: str | None = Header(default=None),
@@ -1305,7 +2466,7 @@ def _drain_bus_best_effort(*, merchant_id: str | None = None) -> None:
 
         drain_once(_build_bus(), merchant_id=merchant_id)
     except Exception as exc:  # noqa: BLE001 — drains never break webhooks
-        logger.warning("Event bus drain failed: %s", exc)
+        logger.warning("Event bus drain failed (%s)", type(exc).__name__)
 
 
 @app.post(
@@ -1437,8 +2598,9 @@ def console_onboarding_readiness(
     recorded on the onboarding row. ``payment_health`` reflects validated
     provider credentials (shape/mode checked locally, no network), not
     merely present strings; ``evidence`` carries observed state
-    (last verified webhook) and ``live_blockers`` names the failing
-    required checks that gate live transactions."""
+    (last verified webhook) and ``sandbox_blockers`` names the failing
+    required checks for sandbox checkout. Live transactions are disabled.
+    ``live_blockers`` remains as a deprecated compatibility alias."""
     from sellable.payments import provider_is_valid
     from sellable.repositories import SandboxRepository
 
@@ -1460,7 +2622,7 @@ def console_onboarding_readiness(
         )
     except Exception:  # noqa: BLE001 — evidence is informational, never fatal
         webhook_last_verified_at = None
-    live_blockers = sorted(
+    sandbox_blockers = sorted(
         check
         for check in (
             "catalog_completeness",
@@ -1480,7 +2642,8 @@ def console_onboarding_readiness(
             "payment_credentials_valid": payment_ok,
             "webhook_last_verified_at": webhook_last_verified_at,
         },
-        "live_blockers": live_blockers,
+        "sandbox_blockers": sandbox_blockers,
+        "live_blockers": sandbox_blockers,
     }
 
 
@@ -1782,6 +2945,7 @@ def console_webhook_subscribe(
     import secrets as _secrets
 
     from sellable.notifications import SUBSCRIBABLE_EVENTS
+    from sellable.outbound import validate_outbound_url
     from sellable.repositories import WebhookRepository
 
     url = body.get("url")
@@ -1795,6 +2959,15 @@ def console_webhook_subscribe(
         )
     if not events:
         raise HTTPException(status_code=400, detail="At least one event is required")
+    try:
+        validate_outbound_url(
+            str(url),
+            allow_private=settings.is_dev_environment,
+            require_https=not settings.is_dev_environment,
+            resolve=not settings.is_dev_environment,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
     secret = _secrets.token_urlsafe(32)
     try:
         subscription = WebhookRepository().create_subscription(
@@ -1885,7 +3058,7 @@ def console_commerce_metrics(
     days: int = 30,
 ) -> dict:
     from sellable.metrics import commerce_metrics
-    from sellable.repositories import AnalyticsRepository, PromotionRepository
+    from sellable.repositories import AnalyticsRepository
 
     core = merchant_core(session)
     return commerce_metrics(
@@ -1906,30 +3079,35 @@ def readiness() -> dict:
     checks: dict[str, object] = {}
     ready = True
     try:
-        pending = OutboxRepository().pending_count()
-        dead = OutboxRepository().dead_letter_count()
-        checks["outbox"] = {"pending": pending, "dead_lettered": dead}
+        OutboxRepository().pending_count()
+        OutboxRepository().dead_letter_count()
+        checks["outbox"] = {"status": "ok"}
     except Exception as error:  # noqa: BLE001 — readiness reports, never crashes
         ready = False
-        checks["outbox"] = {"error": str(error)[:200]}
+        logger.warning("Readiness outbox check failed (%s)", type(error).__name__)
+        checks["outbox"] = {"status": "unavailable"}
     try:
-        checks["payments"] = {
-            "provider": getattr(settings, "payment_provider", "razorpay"),
-            "razorpay_configured": settings.razorpay_is_configured,
-            "stripe_configured": bool(settings.stripe_secret_key),
-        }
+        from sellable.payments import provider_is_valid
+
+        payment_ready = provider_is_valid(settings)
+        checks["payments"] = {"status": "ok" if payment_ready else "unavailable"}
+        ready = ready and payment_ready
     except Exception as error:  # noqa: BLE001
         ready = False
-        checks["payments"] = {"error": str(error)[:200]}
+        logger.warning("Readiness payments check failed (%s)", type(error).__name__)
+        checks["payments"] = {"status": "unavailable"}
     try:
         from sellable.repositories import MerchantRepository
 
-        checks["database"] = {
-            "merchants": len(MerchantRepository().list_all(limit=5))
-        }
+        MerchantRepository().list_all(limit=1)
+        checks["database"] = {"status": "ok"}
     except Exception as error:  # noqa: BLE001
         ready = False
-        checks["database"] = {"error": str(error)[:200]}
+        logger.warning("Readiness database check failed (%s)", type(error).__name__)
+        checks["database"] = {"status": "unavailable"}
+    maintenance_status = _maintenance_readiness()
+    checks["maintenance"] = {"status": maintenance_status}
+    ready = ready and maintenance_status == "ok"
     status_code = 200 if ready else 503
     return JSONResponse(status_code=status_code, content={"ready": ready, "checks": checks})
 
@@ -2066,6 +3244,8 @@ async def stripe_webhook(
         StripeConfigurationError,
     )
 
+    if not settings.is_dev_environment:
+        raise HTTPException(status_code=404, detail="Not found")
     body = await request.body()
     try:
         payload = json.loads(body.decode("utf-8"))
@@ -2115,6 +3295,7 @@ def console_connector_register(
     x_trace_id: str | None = Header(default=None),
 ) -> dict:
     from sellable.connectors.base import ConnectorConfig
+    from sellable.outbound import validate_outbound_url
 
     for field_name in ("connector_id", "provider"):
         if not body.get(field_name):
@@ -2136,6 +3317,12 @@ def console_connector_register(
             field_map=dict(body.get("field_map") or {}),
             timeout_seconds=int(body.get("timeout_seconds") or 15),
             active=True,
+        )
+        validate_outbound_url(
+            f"{config.base_url.rstrip('/')}{config.products_path}",
+            allow_private=settings.is_dev_environment,
+            require_https=not settings.is_dev_environment,
+            resolve=not settings.is_dev_environment,
         )
         return core.connector_register(
             config, trace_id=resolve_trace_id(x_trace_id)
@@ -2217,20 +3404,20 @@ def console_billing(
 
 @app.get("/.well-known/agents.json", tags=["agent-gateway"])
 @limiter.exempt
-def agent_manifest(gateway: AgentGateway = Depends(get_agent_gateway)) -> dict[str, object]:
-    return gateway.discovery_manifest()
+def agent_manifest(merchant: str | None = None) -> dict[str, object]:
+    return _agent_gateway_for_core(_discovery_core(merchant)).discovery_manifest()
 
 
 @app.get("/llms.txt", response_class=PlainTextResponse, tags=["agent-gateway"])
 @limiter.exempt
-def llms_instructions(gateway: AgentGateway = Depends(get_agent_gateway)) -> str:
-    return gateway.llms_instructions()
+def llms_instructions(merchant: str | None = None) -> str:
+    return _agent_gateway_for_core(_discovery_core(merchant)).llms_instructions()
 
 
 @app.get("/catalog.ai.json", tags=["agent-gateway"])
 @limiter.exempt
-def agent_catalog(gateway: AgentGateway = Depends(get_agent_gateway)) -> dict[str, object]:
-    return gateway.catalog_document()
+def agent_catalog(merchant: str | None = None) -> dict[str, object]:
+    return _agent_gateway_for_core(_discovery_core(merchant)).catalog_document()
 
 
 @app.post("/agent/catalog.search", response_model=list[Product], tags=["agent-gateway"])
@@ -2238,9 +3425,9 @@ def agent_catalog(gateway: AgentGateway = Depends(get_agent_gateway)) -> dict[st
 def agent_catalog_search(
     request: Request,
     body: CatalogSearchRequest,
-    gateway: AgentGateway = Depends(get_agent_gateway),
     _api_key: AgentApiKey = Depends(get_agent_api_key),
 ) -> list[Product]:
+    gateway = _agent_gateway_for_key(_api_key)
     return gateway.search_catalog(body)
 
 
@@ -2249,9 +3436,9 @@ def agent_catalog_search(
 def agent_catalog_get(
     request: Request,
     body: CatalogGetRequest,
-    gateway: AgentGateway = Depends(get_agent_gateway),
     _api_key: AgentApiKey = Depends(get_agent_api_key),
 ) -> Product:
+    gateway = _agent_gateway_for_key(_api_key)
     try:
         return gateway.get_catalog_item(body.sku)
     except ValueError as error:
@@ -2263,9 +3450,8 @@ def agent_catalog_get(
 def agent_quote_create(
     request: Request,
     body: SellerRequest,
-    gateway: AgentGateway = Depends(get_agent_gateway),
-    commerce: CommerceCore = Depends(get_commerce),
-    _api_key: AgentApiKey = Depends(get_agent_api_key),
+    commerce: CommerceCore = Depends(get_scoped_commerce),
+    _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
     x_trace_id: str | None = Header(default=None),
     x_delegation_id: str | None = Header(default=None),
 ) -> SellerDecision:
@@ -2279,8 +3465,9 @@ def agent_quote_create(
         trace_id=trace_id,
         route="agent.quotes.create",
         hold_status=403,
+        agent_id=_api_key.buyer_agent_id,
     )
-    return gateway.create_quote(body, trace_id=trace_id)
+    return _agent_gateway_for_key(_api_key).create_quote(body, trace_id=trace_id)
 
 
 @app.post("/agent/quotes.negotiate", response_model=SellerDecision, tags=["agent-gateway"])
@@ -2288,9 +3475,8 @@ def agent_quote_create(
 def agent_quote_negotiate(
     request: Request,
     body: SellerRequest,
-    gateway: AgentGateway = Depends(get_agent_gateway),
-    commerce: CommerceCore = Depends(get_commerce),
-    _api_key: AgentApiKey = Depends(get_agent_api_key),
+    commerce: CommerceCore = Depends(get_scoped_commerce),
+    _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
     x_trace_id: str | None = Header(default=None),
     x_delegation_id: str | None = Header(default=None),
 ) -> SellerDecision:
@@ -2303,8 +3489,9 @@ def agent_quote_negotiate(
         trace_id=trace_id,
         route="agent.quotes.negotiate",
         hold_status=403,
+        agent_id=_api_key.buyer_agent_id,
     )
-    return gateway.create_quote(body, trace_id=trace_id)
+    return _agent_gateway_for_key(_api_key).create_quote(body, trace_id=trace_id)
 
 
 @app.post(
@@ -2317,14 +3504,16 @@ def agent_quote_negotiate(
 def buyer_run(
     request: Request,
     mission: BuyerMission,
-    agent: BuyerAgent = Depends(get_buyer_agent),
-    # The reference buyer creates real orders + consents: signed-only
-    # outside dev/test, like every mutating agent route.
     _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
     x_trace_id: str | None = Header(default=None),
 ) -> BuyerResult:
+    # The reference buyer creates real orders + consents: signed-only
+    # outside dev/test, like every mutating agent route, and always bound
+    # to the caller's own merchant core (§37.2).
+    buyer_core = registry.get(_api_key.merchant_id)
+    agent = BuyerAgent(AgentGateway(buyer_core, SellerAgent(buyer_core, llm=_seller_llm)), llm=_seller_llm)
     result = agent.run(mission, trace_id=resolve_trace_id(x_trace_id))
-    return _with_mission_id(commerce_core.merchant_scope, mission, result)
+    return _with_mission_id(_api_key.merchant_id, mission, result)
 
 
 @app.post("/agent/consents.request", tags=["agent-gateway"])
@@ -2332,7 +3521,7 @@ def buyer_run(
 def agent_consents_request(
     request: Request,
     body: ConsentRequest,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce_signed),
     _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
     x_trace_id: str | None = Header(default=None),
     x_delegation_id: str | None = Header(default=None),
@@ -2349,21 +3538,51 @@ def agent_consents_request(
         amount_paise=order.amount_paise,
         trace_id=trace_id,
         route="agent.consents.request",
+        agent_id=_api_key.buyer_agent_id,
     )
-    try:
-        consent = commerce.issue_consent(body.order_id)
-    except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-    return {
-        "consent_id": consent.consent_id,
-        "order_id": consent.order_id,
-        "amount_paise": consent.amount_paise,
-        "payee_id": consent.payee_id,
-        "purpose": consent.purpose,
-        "expires_at": consent.expires_at.isoformat(),
-        "single_use": consent.single_use,
-        "status": consent.status,
-    }
+    # This authenticated agent request records intent only. Returning a
+    # Consent ID here would let the same agent that proposed an order
+    # authorize it; only an explicit human path may call issue_consent().
+    events = commerce.ledger.for_trace(
+        order.trace_id, merchant_id=order.merchant_id
+    )
+    already_requested = any(
+        event.action == "consent.requested"
+        and (event.inputs_json or {}).get("order_id") == order.order_id
+        and (event.inputs_json or {}).get("buyer_agent_id") == _api_key.buyer_agent_id
+        for event in events
+    )
+    if not already_requested:
+        commerce.ledger.append(
+            LedgerEvent(
+                trace_id=order.trace_id,
+                merchant_id=order.merchant_id,
+                actor=LedgerActor.BUYER_AGENT,
+                action="consent.requested",
+                inputs={
+                    "order_id": order.order_id,
+                    "amount_paise": order.amount_paise,
+                    "buyer_agent_id": _api_key.buyer_agent_id,
+                },
+                output={"status": "awaiting_human_authorization"},
+                reasoning_summary=(
+                    "The agent requested review. No single-use consent or payment "
+                    "authorization was issued."
+                ),
+                agent_id=_api_key.buyer_agent_id,
+            )
+        )
+    return JSONResponse(
+        status_code=202,
+        content={
+            "status": "awaiting_human_authorization",
+            "order_id": order.order_id,
+            "amount_paise": order.amount_paise,
+            "payee_id": order.merchant_id,
+            "purpose": "single_transaction",
+            "single_use": True,
+        },
+    )
 
 
 @app.post("/agent/orders.create", tags=["agent-gateway"])
@@ -2371,8 +3590,7 @@ def agent_consents_request(
 def agent_order_create(
     request: Request,
     body: OrderCreateRequest,
-    gateway: AgentGateway = Depends(get_agent_gateway),
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce_signed),
     _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
     x_trace_id: str | None = Header(default=None),
     x_delegation_id: str | None = Header(default=None),
@@ -2392,6 +3610,7 @@ def agent_order_create(
         amount_paise=None,
         trace_id=trace_id,
         route="agent.orders.create",
+        agent_id=_api_key.buyer_agent_id,
     )
     pre_existing = commerce.get_order_by_idempotency_key(body.idempotency_key)
     if pre_existing is not None and pre_existing.trace_id == trace_id:
@@ -2405,7 +3624,7 @@ def agent_order_create(
             "replayed": True,
         }
 
-    decision = gateway.create_quote(
+    decision = _agent_gateway_for_key(_api_key).create_quote(
         SellerRequest(
             message=body.message,
             intent=body.intent,
@@ -2464,7 +3683,7 @@ def agent_order_create(
 def agent_order_status(
     request: Request,
     body: OrderStatusRequest,
-    commerce: CommerceCore = Depends(get_commerce),
+    commerce: CommerceCore = Depends(get_scoped_commerce),
     _api_key: AgentApiKey = Depends(get_agent_api_key),
 ) -> dict:
     try:
@@ -2520,10 +3739,13 @@ def start_payment(
     order_id: str,
     body: PaymentStartRequest,
     payments: PaymentService = Depends(get_payment_service),
+    commerce: CommerceCore = Depends(get_scoped_commerce_signed),
     _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
 ) -> PaymentAttempt:
     try:
-        return payments.start_payment(order_id=order_id, consent_id=body.consent_id)
+        return payments.start_payment(
+            order_id=order_id, consent_id=body.consent_id, commerce=commerce
+        )
     except RazorpayConfigurationError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
     except RazorpayRequestError as error:
@@ -2543,10 +3765,11 @@ def retry_payment(
     request: Request,
     order_id: str,
     payments: PaymentService = Depends(get_payment_service),
+    commerce: CommerceCore = Depends(get_scoped_commerce_signed),
     _api_key: AgentApiKey = Depends(get_agent_api_key_signed),
 ) -> PaymentAttempt:
     try:
-        return payments.retry_payment(order_id=order_id)
+        return payments.retry_payment(order_id=order_id, commerce=commerce)
     except RazorpayConfigurationError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
     except RazorpayRequestError as error:
@@ -2557,9 +3780,9 @@ def retry_payment(
 
 @app.post(
     "/webhooks/razorpay",
-    response_model=PaymentAttempt,
+    response_model=None,
     tags=["payments"],
-    summary="Verify and reconcile a Razorpay payment webhook.",
+    summary="Verify and reconcile a Razorpay payment or refund webhook.",
 )
 # Not exempt: the one unauthenticated HMAC-verifying endpoint still gets a
 # generous per-IP bucket against floods and signature-probing. Genuine
@@ -2568,9 +3791,58 @@ def retry_payment(
 async def razorpay_webhook(
     request: Request,
     x_razorpay_signature: str | None = Header(default=None),
+    x_razorpay_event_id: str | None = Header(default=None, alias="x-razorpay-event-id"),
     payments: PaymentService = Depends(get_payment_service),
-) -> PaymentAttempt:
+    refunds: RefundService = Depends(get_refund_service),
+) -> PaymentAttempt | dict[str, str]:
     body = await request.body()
+    # Authenticate before parsing untrusted JSON to select a webhook handler.
+    # The selected handler verifies again before it reconciles provider state.
+    webhook_rails = []
+    for candidate in (getattr(payments, "rail", None), refunds.rail):
+        if candidate is not None and all(candidate is not rail for rail in webhook_rails):
+            webhook_rails.append(candidate)
+    signature_error = None
+    verified = False
+    for webhook_rail in webhook_rails:
+        try:
+            webhook_rail.verify_webhook(body, x_razorpay_signature)
+            verified = True
+            break
+        except InvalidWebhookSignatureError as error:
+            signature_error = error
+        except RazorpayConfigurationError:
+            continue
+    if not verified:
+        if signature_error is not None:
+            raise HTTPException(status_code=401, detail=str(signature_error)) from signature_error
+        raise HTTPException(status_code=503, detail="Razorpay webhook is not configured")
+
+    try:
+        payload = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+        payload = None
+    event_name = payload.get("event") if isinstance(payload, dict) else None
+
+    if isinstance(event_name, str) and event_name.startswith("refund."):
+        try:
+            result = refunds.handle_webhook(
+                body,
+                x_razorpay_signature,
+                event_id=x_razorpay_event_id,
+                core_for_merchant=registry.get,
+            )
+        except InvalidWebhookSignatureError as error:
+            raise HTTPException(status_code=401, detail=str(error)) from error
+        except RazorpayConfigurationError as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+        except UnexpectedOrderStateError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        _drain_bus_best_effort()
+        return {key: str(value) for key, value in result.items()}
+
     try:
         attempt = payments.handle_webhook(body, x_razorpay_signature)
     except InvalidWebhookSignatureError as error:
@@ -2583,11 +3855,8 @@ async def razorpay_webhook(
         raise HTTPException(status_code=409, detail=str(error)) from error
     except (UnknownProviderOrderError, UnsupportedWebhookEventError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
-    # Verified settlement fans out asynchronously: analytics, merchant
-    # notifications, fulfillment, and trust update off the durable outbox.
     _drain_bus_best_effort()
     return attempt
-
 
 @app.post(
     "/orders/{order_id}/refund",
@@ -2756,7 +4025,6 @@ def _summarize_order(
     dead consent as ISSUED — the exact bug behind the stale START PAYMENT
     button and the "Consent is not available for use" 409 loop.
     """
-    order_id = getattr(order, "order_id")
     status = getattr(order, "status")
 
     items: list[dict[str, object]] = []
@@ -2772,6 +4040,7 @@ def _summarize_order(
     payment_order_id: str | None = None
     payment_status: str | None = None
     payment_id: str | None = None
+    failure_reason: str | None = None
 
     for e in events:
         output = e.output_json or {}
@@ -2795,6 +4064,9 @@ def _summarize_order(
         elif e.action in ("webhook.reconciled", "payment.captured", "payment.failed"):
             payment_status = output.get("status") or payment_status
             payment_id = e.provider_ref or payment_id
+            candidate_reason = output.get("failure_reason")
+            if isinstance(candidate_reason, str):
+                failure_reason = candidate_reason
         elif e.action == "order.paid":
             payment_status = payment_status or "CAPTURED"
             payment_id = e.provider_ref or payment_id
@@ -2805,6 +4077,8 @@ def _summarize_order(
         payment_status = "CAPTURED"
     if payment_status is None and status in ("PAYMENT_FAILED", "ABORTED", "REFUNDED"):
         payment_status = "FAILED"
+    if status == "PAYMENT_FAILED" and failure_reason is None:
+        failure_reason = "payment_failed"
 
     # Display vocabulary: the Consent record enum uses USED, but every
     # order/transaction summary surfaces the same state as CONSUMED (the
@@ -2863,6 +4137,7 @@ def _summarize_order(
         "payment_status": payment_status,
         "payment_order_id": payment_order_id,
         "payment_id": payment_id,
+        "failure_reason": failure_reason,
     }
 
 
@@ -3179,13 +4454,9 @@ def console_approve_order(
     commerce: CommerceCore = Depends(get_commerce),
     session: MerchantSession = Depends(get_merchant_session),
 ) -> dict:
-    # Trust model (P3-13, intentional): member-level approval. Approvals are the
-    # day-to-day operational queue; owner-only gates stay on policy changes and
-    # money-out (refunds via require_owner). Capture still needs a real payer.
+    # Merchant approval is a business-policy gate only. Payment consent
+    # remains a separate action by the authenticated customer/payer.
     core = merchant_core(session)
-    # Validate issuability BEFORE the approval side effect: approve_order
-    # writes DB + ledger, so a subsequent issue_consent failure must not
-    # leave an "approved" order behind a 400 response.
     try:
         order = core.get_order(order_id)
     except ValueError as error:
@@ -3199,35 +4470,25 @@ def console_approve_order(
         raise HTTPException(
             status_code=400, detail="Order does not require merchant approval"
         )
-    if core.consent_service.active_for_order(order.order_id) is not None:
-        raise HTTPException(
-            status_code=400, detail="A consent is already active for this order"
-        )
     try:
         core.approve_order(order_id)
-        consent = core.issue_consent(order_id)
-        # The mission row is a pointer, not a second state machine: this
-        # only refreshes its consent link / last-known state so the AI
-        # Buyer mission is resumable as payment-ready after a restart.
-        # Money state stays on the order; the continuation endpoint
-        # re-derives everything from it.
+        # Merchant approval never grants the buyer's payment consent.
         mission_id: str | None = None
         try:
             buyer_mission_service.note_approval(
                 merchant_id=session.merchant_id,
                 order_id=order_id,
-                consent_id=consent.consent_id,
             )
             mission_row = buyer_mission_service.find_for_order(
                 session.merchant_id, order_id
             )
             mission_id = mission_row.mission_id if mission_row else None
         except Exception as exc:  # noqa: BLE001 — pointer refresh is additive
-            logger.warning("Buyer mission approval refresh failed: %s", exc)
+            logger.warning("Buyer mission approval refresh failed (%s)", type(exc).__name__)
         return {
             "status": "approved",
             "order_id": order_id,
-            "consent_id": consent.consent_id,
+            "consent_required": True,
             # Only AI-buyer missions carry a mission_id — the console uses
             # it to resume the A2A continuation (never the human chat flow).
             "mission_id": mission_id,
@@ -3253,19 +4514,27 @@ def console_reject_order(
         order = core.get_order(order_id)
     except ValueError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
-    if order.status is OrderStatus.PAYMENT_PENDING and order.provider_link_id:
-        # A live provider link exists: cancel it first so the aborted order
-        # can never be paid afterwards. Fail closed — no abort while the
-        # link may still be payable.
+    if order.status in {OrderStatus.PAYMENT_PENDING, OrderStatus.PAYMENT_FAILED}:
+        # Fail closed if a possibly live link cannot be positively cancelled.
         try:
-            payments.cancel_provider_link(order_id, commerce=core)
+            cancelled = payments.cancel_provider_link(order_id, commerce=core)
+            if not cancelled:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Cannot abort until the provider confirms link cancellation.",
+                )
         except (RazorpayConfigurationError, RazorpayRequestError) as error:
             raise HTTPException(
                 status_code=502,
                 detail=f"Could not cancel the live payment link: {error}",
             ) from error
     try:
-        core.mark_aborted(order_id, reason="Order rejected by merchant via console.")
+        core.mark_aborted(
+            order_id,
+            reason="Order rejected by merchant via console.",
+            provider_link_cancelled=order.status
+            in {OrderStatus.PAYMENT_PENDING, OrderStatus.PAYMENT_FAILED},
+        )
         return {"status": "rejected", "order_id": order_id}
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
@@ -3293,6 +4562,30 @@ def console_fulfill_order(
         return {"status": order.status, "order_id": order_id}
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.post("/console/orders/{order_id}/inventory/acknowledge", tags=["console"])
+@limiter.limit("30/minute")
+def console_acknowledge_inventory_source(
+    request: Request,
+    order_id: str,
+    session: MerchantSession = Depends(get_merchant_session),
+) -> dict[str, object]:
+    """Acknowledge source sync after the merchant owner confirms this order is applied."""
+    require_owner(session)
+    core = merchant_core(session)
+    try:
+        skus = core.acknowledge_inventory_source_order(
+            order_id,
+            acknowledged_by=session.auth_user_id or "demo-owner",
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {
+        "status": "acknowledged" if skus else "already_acknowledged",
+        "order_id": order_id,
+        "skus": skus,
+    }
 
 
 @app.get("/console/insights", response_model=ConsoleGrowthMetrics, tags=["console"])
@@ -3492,58 +4785,6 @@ def transaction_events(
     }
 
 
-@app.get("/agents/status", tags=["console"])
-@limiter.limit("60/minute")
-def agents_status(
-    request: Request,
-    commerce: CommerceCore = Depends(get_commerce),
-    ledger: LedgerRepository = Depends(get_ledger),
-    seller_agent: SellerAgent = Depends(get_seller_agent),
-    buyer_agent: BuyerAgent = Depends(get_buyer_agent),
-    gateway: AgentGateway = Depends(get_agent_gateway),
-    session: MerchantSession = Depends(get_merchant_session),
-) -> Response:
-    """Report real, backend-driven component state (never hardcoded green).
-
-    Aggregate health only, served from a short per-merchant snapshot cache
-    with single-flight rebuilds. Per-stage durations go out as a
-    Server-Timing header (stage names only — never secrets or tokens).
-    """
-    import time as _time
-
-    from fastapi.encoders import jsonable_encoder
-    from fastapi.responses import JSONResponse
-
-    from sellable.status import get_cached_status_snapshot
-
-    timings: dict[str, float] = {}
-    start = _time.perf_counter()
-    core = merchant_core(session)
-    timings["merchant"] = (_time.perf_counter() - start) * 1000.0
-
-    def _build() -> dict[str, object]:
-        return build_status(
-            commerce=core,
-            ledger=ledger,
-            seller_agent=seller_agent,
-            buyer_agent=buyer_agent,
-            gateway=gateway,
-            llm_adapter=_seller_llm,
-            llm_init_error=_llm_init_error,
-            timings=timings,
-        )
-
-    payload, cached = get_cached_status_snapshot(session.merchant_id, _build)
-    timings["total"] = (_time.perf_counter() - start) * 1000.0
-    server_timing = "; ".join(
-        f"{name};dur={value:.1f}" for name, value in sorted(timings.items())
-    )
-    return JSONResponse(
-        content=jsonable_encoder(payload),
-        headers={"Server-Timing": server_timing, "X-Status-Cached": "1" if cached else "0"},
-    )
-
-
 @app.post("/catalog/products", response_model=Product, tags=["console"])
 @limiter.limit("10/minute")
 def console_create_product(
@@ -3710,8 +4951,46 @@ def console_store(
     return {
         "merchant_id": record.merchant_id,
         "name": record.name,
+        "tax_origin_state": record.tax_origin_state,
         "role": session.role,
         "created_at": record.created_at.isoformat(),
+    }
+
+
+@app.put("/console/store/tax-origin", tags=["console"])
+@limiter.limit("10/minute")
+def console_update_tax_origin(
+    request: Request,
+    body: MerchantTaxOriginRequest,
+    session: MerchantSession = Depends(get_merchant_session),
+    x_trace_id: str | None = Header(default=None),
+) -> dict[str, str]:
+    """Set the merchant's authoritative tax origin; buyer agents cannot set it."""
+    require_owner(session)
+    repository = MerchantRepository()
+    previous = repository.get(session.merchant_id)
+    if previous is None:
+        raise HTTPException(status_code=404, detail="Merchant record not found")
+    record = repository.set_tax_origin_state(
+        session.merchant_id, body.state
+    )
+    if record is None:
+        raise HTTPException(status_code=404, detail="Merchant record not found")
+    if previous.tax_origin_state != record.tax_origin_state:
+        merchant_core(session)._record(
+            trace_id=resolve_trace_id(x_trace_id),
+            actor=LedgerActor.HUMAN,
+            action="merchant.tax_origin_updated",
+            inputs={"previous_state": previous.tax_origin_state},
+            output={"tax_origin_state": record.tax_origin_state},
+            reasoning_summary=(
+                "Merchant owner updated the origin used for server-calculated GST."
+            ),
+        )
+    registry.invalidate(session.merchant_id)
+    return {
+        "merchant_id": record.merchant_id,
+        "tax_origin_state": record.tax_origin_state or "",
     }
 
 
@@ -3740,7 +5019,7 @@ def console_onboarding(
                 db.query(MerchantUserRecord).filter_by(auth_user_id=user.auth_user_id).first()
             )
     except Exception as exc:
-        logger.error("Onboarding membership check failed: %s", exc)
+        logger.error("Onboarding membership check failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=500, detail="Database error during onboarding") from exc
     if existing is not None:
         raise HTTPException(
@@ -3764,7 +5043,7 @@ def console_onboarding(
             )
             db.commit()
     except Exception as exc:
-        logger.error("Onboarding membership write failed: %s", exc)
+        logger.error("Onboarding membership write failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=500, detail="Could not link merchant membership") from exc
     record = MerchantRepository().get(merchant_id)
     return {
@@ -3791,7 +5070,7 @@ def console_buyer_run(
     """Run the reference AI buyer against the authenticated merchant's own store.
 
     .. deprecated::
-        Target architecture (``SELLABLE_ARCHITECTURE.md`` §7, §55) runs no
+        Target architecture (``architecture.md`` §7, §55) runs no
         Buyer Agent as a core component. Retained for demo/eval continuity
         during the revamp; frozen, no new features.
 
@@ -3819,7 +5098,7 @@ def _with_mission_id(
             merchant_id=merchant_id, mission=mission, result=result
         )
     except Exception as exc:  # noqa: BLE001 — mission persistence is additive
-        logger.warning("Buyer mission persistence failed: %s", exc)
+        logger.warning("Buyer mission persistence failed (%s)", type(exc).__name__)
         return result
     if mission_id:
         result = result.model_copy(update={"mission_id": mission_id})
@@ -3892,6 +5171,7 @@ def console_buyer_mission_continue(
     payments: PaymentService = Depends(get_payment_service),
     commerce: CommerceCore = Depends(get_commerce),
     session: MerchantSession = Depends(get_merchant_session),
+    user: AuthenticatedUser = Depends(get_authenticated_user),
 ) -> ConsoleBuyerMission:
     core = merchant_core(session)
     try:
@@ -3900,6 +5180,7 @@ def console_buyer_mission_continue(
             payments=payments,
             mission_id=mission_id,
             merchant_id=session.merchant_id,
+            approved_by_user_id=user.auth_user_id,
             buyer_agent=merchant_buyer_agent(core),
         )
     except UnknownBuyerMissionError as error:
@@ -4159,28 +5440,35 @@ def console_order_create(
     }
 
 
+@app.post("/buyer/orders/{order_id}/consent", tags=["buyer-consent"])
+@limiter.limit("30/minute")
+def buyer_consent_request(
+    request: Request,
+    order_id: str,
+    user: AuthenticatedUser = Depends(get_authenticated_user),
+) -> dict:
+    # Resolve only the order's merchant scope. No order details are returned
+    # unless the verified Supabase subject matches the persisted customer.
+    order = OrderRepository().get(order_id)
+    if order is None:
+        raise HTTPException(status_code=404, detail="Order not found")
+    try:
+        core = registry.get(order.merchant_id)
+    except Exception:
+        raise HTTPException(status_code=404, detail="Order not found") from None
+    return _issue_buyer_consent(core, order_id, user)
+
+
 @app.post("/console/orders/{order_id}/consent", tags=["console"])
 @limiter.limit("30/minute")
 def console_consent_request(
     request: Request,
     order_id: str,
     session: MerchantSession = Depends(get_merchant_session),
+    user: AuthenticatedUser = Depends(get_authenticated_user),
 ) -> dict:
     core = merchant_core(session)
-    try:
-        consent = core.issue_consent(order_id)
-    except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-    return {
-        "consent_id": consent.consent_id,
-        "order_id": consent.order_id,
-        "amount_paise": consent.amount_paise,
-        "payee_id": consent.payee_id,
-        "purpose": consent.purpose,
-        "expires_at": consent.expires_at.isoformat(),
-        "single_use": consent.single_use,
-        "status": consent.status,
-    }
+    return _issue_buyer_consent(core, order_id, user)
 
 
 @app.post(

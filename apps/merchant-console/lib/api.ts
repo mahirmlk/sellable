@@ -113,6 +113,7 @@ export interface ConsoleTransaction {
   payment_order_id?: string | null;
   payment_id?: string | null;
   payment_url?: string | null;
+  failure_reason?: string | null;
 }
 
 // --- Checkout sessions (durable chat state; the order stays authoritative) ---
@@ -1074,11 +1075,22 @@ export interface StoreInfo {
   name: string;
   role: string;
   created_at: string;
+  tax_origin_state?: string | null;
 }
 
 export async function getStore(): Promise<StoreInfo> {
   if (isDemoMode()) return demoAdapter.getStore();
   return apiFetch<StoreInfo>("/console/store");
+}
+
+export async function updateMerchantTaxOrigin(state: string): Promise<Pick<StoreInfo, "merchant_id" | "tax_origin_state">> {
+  if (isDemoMode()) {
+    return { merchant_id: "mrc_demo_store", tax_origin_state: state.toUpperCase() };
+  }
+  return apiFetch<Pick<StoreInfo, "merchant_id" | "tax_origin_state">>(
+    "/console/store/tax-origin",
+    { method: "PUT", body: JSON.stringify({ state }) },
+  );
 }
 
 export async function onboardMerchant(storeName: string): Promise<StoreInfo> {
@@ -1145,6 +1157,19 @@ export async function refundOrder(
   return apiFetch<RefundResult>(`/orders/${orderId}/refund?${params.toString()}`, {
     method: "POST",
   });
+}
+
+/** Owner confirms the source system has applied this exact order to stock. */
+export async function acknowledgeInventorySourceOrder(
+  orderId: string
+): Promise<{ status: "acknowledged" | "already_acknowledged"; order_id: string }> {
+  if (isDemoMode()) {
+    throw new ApiError(403, "Forbidden", "Inventory source acknowledgements are unavailable in demo mode");
+  }
+  return apiFetch<{ status: "acknowledged" | "already_acknowledged"; order_id: string }>(
+    `/console/orders/${encodeURIComponent(orderId)}/inventory/acknowledge`,
+    { method: "POST" }
+  );
 }
 
 /** Mark a paid order FULFILLED (merchant confirmation of delivery). */
@@ -1757,6 +1782,8 @@ export interface ReadinessView {
     payment_credentials_valid: boolean;
     webhook_last_verified_at: string | null;
   } | null;
+  sandbox_blockers?: string[];
+  /** @deprecated Use sandbox_blockers; retained for older API clients. */
   live_blockers?: string[];
 }
 

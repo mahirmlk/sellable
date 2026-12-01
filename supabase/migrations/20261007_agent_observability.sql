@@ -1,4 +1,4 @@
--- Phase 4 agent observability (SELLABLE_ARCHITECTURE.md §8.2, §8.3,
+-- Phase 4 agent observability (architecture.md §8.2, §8.3,
 -- §29.1, §38 agent_runs/model_calls/tool_calls).
 --
 -- New tables (created by SQLAlchemy Base.metadata.create_all; this file
