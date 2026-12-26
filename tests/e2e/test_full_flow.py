@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.pool import StaticPool
 
-from sellable.contracts import IntentMandate, utc_now
+from sellable.contracts import utc_now
 from sellable.core import CommerceCore
 from sellable.ledger.database import Base
 from sellable.ledger.service import LedgerRepository
@@ -31,15 +31,6 @@ def full_stack() -> tuple[BuyerAgent, CommerceCore]:
 def test_e2e_happy_path(full_stack: tuple[BuyerAgent, CommerceCore]) -> None:
     """Full buyer mission through to READY_FOR_CONSENT."""
     buyer, commerce = full_stack
-    mission = type("Mission", (), {
-        "buyer_agent_id": "buyer_e2e",
-        "message": "I need coffee for my desk",
-        "budget_ceiling_paise": 200_000,
-        "allowed_categories": ["accessories", "gifting", "snacks"],
-        "purpose": "Buy coffee",
-        "expires_at": utc_now() + timedelta(minutes=10),
-        "request_upsell": True,
-    })()
     from sellable.contracts import BuyerMission
 
     result = buyer.run(BuyerMission(

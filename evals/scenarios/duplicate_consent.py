@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-import pytest
 from sqlalchemy import create_engine
 
 from sellable.contracts import IntentMandate, CartItem, CartMandate, utc_now

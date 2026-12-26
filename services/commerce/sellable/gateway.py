@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from agents.seller.agent import SellerAgent, SellerDecision, SellerRequest
-from sellable.catalog import UnknownSkuError
 from sellable.contracts import CatalogSearchRequest, Product
 from sellable.core import CommerceCore
 from sellable.delegations import AuthorizationDecision, OperationScope

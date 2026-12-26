@@ -23,7 +23,6 @@ from sellable.contracts import (
 from sellable.core import CommerceCore
 from sellable.orders import InvalidOrderTransitionError
 from sellable.payments.razorpay import (
-    InvalidWebhookSignatureError,
     RazorpayAdapter,
     RazorpayConfigurationError,
     RazorpayRequestError,

@@ -1,7 +1,7 @@
 """Reference Buyer Agent proving the agent-to-agent discovery and quote loop.
 
 .. deprecated::
-    Target architecture (``architecture.md`` §7, §55) runs **no
+    Target architecture (``ARCHITECTURE.md`` §7, §55) runs **no
     Buyer Agent as a core platform component** — external customer-side
     agents are clients of the Protocol Gateway, not in-process runtimes.
     This module is retained as a reference/external test client for evals
@@ -22,7 +22,7 @@ from agents.buyer.graph import build_buyer_graph
 from agents.buyer.policies import BuyerPolicy, BuyerPolicyVerdict
 from agents.buyer.tools import BuyerTools
 from agents.llm.adapters.base import LLMAdapter, reply_amounts_known, reply_skus_known
-from agents.seller.agent import SellerAction, SellerDecision, SellerRequest
+from agents.seller.agent import SellerAction, SellerDecision
 from sellable.catalog import UnknownSkuError
 from sellable.contracts import (
     BuyerMission,

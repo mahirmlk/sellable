@@ -6,8 +6,11 @@
 //
 // - production: reads/writes the authenticated merchant's tenant via
 //   GET/PUT /console/onboarding/progress (plus catalog/policy/readiness
-//   endpoints for live values). No merchant yet → keeps state locally
-//   until the store step creates one, then pushes it to the backend.
+//   endpoints for live values). No merchant yet → the backend progress
+//   endpoints require a merchant session, so pre-merchant progress is kept
+//   in a production-local browser slot (refresh-resume on this device) until
+//   the store step creates the merchant, then pushes it to the backend and
+//   clears the local slot.
 // - demo: curated prefill + localStorage only. Never calls production
 //   write APIs (Phase 3 replaces this with the isolated demo adapter).
 
@@ -82,6 +85,10 @@ export const DEMO_PREFILL: Record<string, Record<string, unknown>> = {
 };
 
 const DEMO_STORAGE_KEY = "sellable_demo_onboarding_v1";
+// Pre-merchant production progress (backend progress endpoints require a
+// merchant session). Same-device refresh resume only; cleared on the first
+// successful backend save. Never used in demo mode.
+const PRODUCTION_LOCAL_KEY = "sellable_production_onboarding_local_v1";
 
 export function defaultWizardState(mode: OnboardingMode): WizardState {
   return {
@@ -139,8 +146,20 @@ export async function loadWizardState(mode: OnboardingMode): Promise<{
       backendAvailable: true,
     };
   } catch {
-    // No merchant yet (onboarding_required) or backend down: keep state
-    // locally until the store step creates the merchant.
+    // No merchant yet (onboarding_required) or backend down: resume from
+    // the pre-merchant local slot when present (same-device refresh),
+    // otherwise start fresh. The store step flips to backend persistence.
+    try {
+      const raw = localStorage.getItem(PRODUCTION_LOCAL_KEY);
+      if (raw) {
+        return {
+          state: sanitizeState(JSON.parse(raw), mode),
+          backendAvailable: false,
+        };
+      }
+    } catch {
+      // Corrupt/blocked local storage → start fresh, never crash onboarding.
+    }
     return { state: defaultWizardState(mode), backendAvailable: false };
   }
 }
@@ -158,13 +177,27 @@ export async function persistWizardState(
     }
     return false;
   }
-  if (!backendAvailable) return false;
+  if (!backendAvailable) {
+    // Pre-merchant: persist to the production-local slot so a refresh (or
+    // signing back in on this device) resumes instead of restarting.
+    try {
+      localStorage.setItem(PRODUCTION_LOCAL_KEY, JSON.stringify(state));
+    } catch {
+      // Storage full/blocked → session-only progress, still resumable in-page.
+    }
+    return false;
+  }
   try {
     await saveOnboardingProgress({
       current_step: state.current,
       completed_steps: state.completed,
       data: state.data,
     });
+    try {
+      localStorage.removeItem(PRODUCTION_LOCAL_KEY);
+    } catch {
+      // Best-effort hygiene; backend state is authoritative from here on.
+    }
     return true;
   } catch {
     return false;

@@ -64,7 +64,6 @@ class BaseConnector:
 
     def fetch_products(self, merchant_id: str, *, limit: int = 500) -> list:
         """Normalized canonical products for the merchant."""
-        from sellable.contracts import Product
 
         products = []
         for record in self.fetch_raw(limit=limit):
@@ -114,8 +113,8 @@ class BaseConnector:
             title=title,
             description=description,
             price_paise=price,
-            floor_paise=int(floor) if floor is not None else max(price * 80 // 100, 1),
-            stock=int(mapped("stock", "inventory", "quantity", default=0)),
+            floor_paise=floor_paise,
+            stock=stock,
             category=str(mapped("category", "type", default="general")),
             attributes={
                 k: v for k, v in record.items()

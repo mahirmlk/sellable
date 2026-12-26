@@ -254,7 +254,7 @@ def test_refund_over_cap_escalates(commerce_core: CommerceCore) -> None:
 
 def test_exchange_blocked_escalates(commerce_core: CommerceCore) -> None:
     core = commerce_core
-    order = _paid_order(core)
+    _paid_order(core)
     customer_id = _delegated_customer(core)
     result = _agent(core).respond(
         CSRequest(

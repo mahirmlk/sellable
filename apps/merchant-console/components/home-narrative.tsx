@@ -5,7 +5,7 @@ import { IsoChip } from "./iso-stack";
 import { ProblemChain, ShopFloor } from "./narrative-diagrams";
 
 // Narrative sections, written plainly. No invented orders, no sample
-// amounts. Architecture source: architecture.md.
+// amounts. Architecture source: ARCHITECTURE.md.
 
 export function Problem() {
   return (

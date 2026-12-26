@@ -294,7 +294,7 @@ sellable/
 │   └── webhook/
 │
 ├── docs/
-│   ├── architecture.md
+│   ├── ARCHITECTURE.md
 │   ├── PLAN.md
 │   └── DEMO.md
 │

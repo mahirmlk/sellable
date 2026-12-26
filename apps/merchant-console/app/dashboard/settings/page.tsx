@@ -460,7 +460,7 @@ export default function SettingsPage() {
             ) : (
               <>
                 <StatusIndicator label="Seller Agent" state={status?.seller_agent.state} detail={status?.seller_agent.detail} mode={status?.seller_agent.mode} loading={statusLoading} />
-                <StatusIndicator label="Buyer Agent" state={status?.buyer_agent.state} detail={status?.buyer_agent.detail} mode={status?.buyer_agent.mode} loading={statusLoading} />
+                <StatusIndicator label="External buyer agents" state={status?.buyer_agent.state} detail={status?.buyer_agent.detail} mode={status?.buyer_agent.mode} loading={statusLoading} />
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mt-3 pt-3 border-t border-black/[0.06]">
                   <div>
                     <div className="text-[13px] text-neutral-500 mb-1">Provider</div>

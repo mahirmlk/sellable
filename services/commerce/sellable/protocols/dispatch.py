@@ -6,7 +6,7 @@ transports; business logic stays in the domain services.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from sellable.delegations import AuthorizationOutcome, OperationScope
 
@@ -103,7 +103,6 @@ def _ctx_delegation(ctx: ProtocolContext, delegation_id=None):
 
 def search_catalog(core, sessions, ctx: ProtocolContext, *, query: str, categories=None):
     require_capability(sessions, core, ctx, "catalog.search")
-    from sellable.contracts import CatalogSearchRequest
 
     return core.catalog.search(query, set(categories or ()))
 
@@ -182,7 +181,6 @@ def negotiate_quote(
 ):
     require_capability(sessions, core, ctx, "quotes.negotiate")
     authorize_scope(core, ctx, OperationScope.CART_WRITE)
-    from sellable.contracts import QuoteNegotiationOutcome
 
     try:
         outcome = core.negotiate_quote(quote_id, proposed_total_paise, trace_id=ctx.trace_id)
@@ -197,7 +195,7 @@ def evaluate_promotions(
     coupon_code=None, channel: str = "agent",
 ):
     require_capability(sessions, core, ctx, "promotions.evaluate")
-    from sellable.promotions import PromotionEngine, PromotionLine
+    from sellable.promotions import PromotionLine
 
     if checkout_id is not None:
         checkout = core.checkout_service.get_checkout(checkout_id, core.merchant_scope)

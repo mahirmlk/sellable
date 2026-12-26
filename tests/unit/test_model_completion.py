@@ -17,7 +17,6 @@ from sellable.delegations import DelegationGrant, OperationScope
 from sellable.ledger.database import Base
 from sellable.ledger.service import LedgerRepository
 from sellable.protocols.identity import IdentityLevel, IdentityLinkService
-from sellable.repositories import IdentityLinkRepository
 from sellable.trust import AgentAccessTier, TrustAssessment, TrustTier, derive_access_tier
 
 
@@ -231,10 +230,6 @@ def test_readiness_advances_stage_when_all_checks_pass(commerce_core: CommerceCo
     assert onboarding is not None
     if all(results.values()):
         assert onboarding.stage.value == "READY_FOR_REVIEW"
-        actions = [
-            e.action
-            for e in commerce_core.ledger.for_trace(_trace())  # trace differs; use all_events
-        ]
     # The advanced ledger event exists regardless of which checks passed.
     all_actions = [
         e.action

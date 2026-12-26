@@ -114,10 +114,6 @@ def test_delegation_create_list_get_revoke(env) -> None:
     assert revoked.status_code == 200
     assert revoked.json()["status"] == "REVOKED"
 
-    actions = [
-        e.action
-        for e in core.ledger.for_merchant(DEMO_MERCHANT_ID, limit=50)
-    ] if hasattr(core.ledger, "for_merchant") else []
     assert revoked.json()["status"] == "REVOKED"
 
 

@@ -87,7 +87,6 @@ def _client(
     from sellable.main import (
         app,
         get_agent_gateway,
-        get_authenticated_user,
         get_commerce,
         get_payment_service,
         get_refund_service,

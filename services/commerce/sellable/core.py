@@ -40,8 +40,6 @@ from sellable.contracts import (
     PromotionResult,
     Quote,
     QuoteNegotiationOutcome,
-    RefundRequestStatus,
-    ReturnStatus,
     RiskLevel,
     ShippingMethod,
     ShippingMethodConfig,
@@ -50,7 +48,6 @@ from sellable.contracts import (
     SupportCasePriority,
     SupportCategory,
     TaxRate,
-    TrustTier,
     utc_now,
 )
 from sellable.delegations import AuthorizationOutcome, OperationScope

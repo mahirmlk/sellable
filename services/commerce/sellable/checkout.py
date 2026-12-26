@@ -494,7 +494,7 @@ class CheckoutService:
     def _negotiated_lines(
         self, quote_id: str, merchant_id: str, cart: Cart
     ) -> list[CheckoutLine]:
-        from sellable.quotes import QuoteError, QuoteService as _QuoteService
+        from sellable.quotes import QuoteService as _QuoteService
 
         if self._quotes is None:
             raise CheckoutError("quotes are not configured")

@@ -701,7 +701,7 @@ export default function CaseStudyClient() {
             The same gating discipline governs money. The agent may hold a valid quote while the system waits for the guardrails to clear — consent, policy, HITL — then releases it exactly once.
           </p>
           <p className="mt-3 font-sans text-[1.0rem] leading-[1.65] text-neutral-600">
-            Each step in the workflow is not just a UI state — it is a ledger event. The Buyer Agent discovers the merchant via <code className="font-mono text-[0.86rem] bg-black/5 px-1.5 py-0.5 border border-black/10">/.well-known/agents.json</code>, reads the machine-readable catalog, and initiates a quote request. The Seller Agent responds with a price computed from real catalog data, bounded negotiation rules, and margin floors. The Policy Engine validates both sides: the buyer&apos;s budget ceiling and the merchant&apos;s floor price. Only when both allow does the flow proceed to consent. The consent token is single-use, amount-bound, and expiring — it cannot be replayed, cannot exceed the amount, and cannot be reused after payment. If any gate fails, the flow stops gracefully with a structured explanation. Nothing is retried silently. Nothing is left ambiguous.
+            Each step in the workflow is not just a UI state — it is a ledger event. An external buyer agent — an independent client, never hosted by SELLABLE — discovers the merchant via <code className="font-mono text-[0.86rem] bg-black/5 px-1.5 py-0.5 border border-black/10">/.well-known/agents.json</code>, reads the machine-readable catalog, and initiates a quote request. The Seller Agent responds with a price computed from real catalog data, bounded negotiation rules, and margin floors. The Policy Engine validates both sides: the buyer&apos;s budget ceiling and the merchant&apos;s floor price. Only when both allow does the flow proceed to consent. The consent token is single-use, amount-bound, and expiring — it cannot be replayed, cannot exceed the amount, and cannot be reused after payment. If any gate fails, the flow stops gracefully with a structured explanation. Nothing is retried silently. Nothing is left ambiguous.
           </p>
           <PlainWords>
             Here is the whole purchase in one breath: an AI finds your store, asks for a price, haggles a little, gets a one-time permission token, pays through Razorpay, and every one of those steps is written down so you can replay it later. If a rule says no at any point, the flow stops — politely, with an explanation.
@@ -738,7 +738,7 @@ export default function CaseStudyClient() {
           </PlainWords>
 
           {/* Hand-drawn (Excalidraw-style) diagrams — same style as
-              architecture.md; fixed viewBoxes scale cleanly everywhere. */}
+              ARCHITECTURE.md; fixed viewBoxes scale cleanly everywhere. */}
           <div className="mt-7 border border-black/10 bg-white overflow-hidden p-6">
             <div className="font-mono text-[0.62rem] tracking-[0.12em] uppercase text-neutral-400 mb-4">Architecture flow — an external buyer agent checks out, start to PAID</div>
             <SketchArchitectureDiagram />
@@ -757,7 +757,7 @@ export default function CaseStudyClient() {
                 <div className="mt-4 space-y-2.5">
                   {[
                     ["Human layer", "Buyer human · Merchant operator", "from-zinc-50 to-white"],
-                    ["Agent layer", "Buyer Agent (LangGraph) ↔ Seller Agent (LangGraph)", "from-orange-50 to-white border-[#ff6900]/20"],
+                    ["Agent layer", "External buyer agent (independent client) ↔ Seller Agent (LangGraph)", "from-orange-50 to-white border-[#ff6900]/20"],
                     ["Gateway & Discovery", "agents.json · llms.txt · catalog.ai.json · HMAC auth", "from-sky-50 to-white"],
                     ["Commerce Core", "Catalog · Quote · Negotiation · Orders · Consent · Refunds", "from-violet-50 to-white"],
                     ["Policy & Trust", "Deterministic Policy Engine · XAI Ledger (append-only)", "from-emerald-50 to-white border-emerald-200"],
@@ -806,9 +806,9 @@ export default function CaseStudyClient() {
               <div className="mt-1 font-mono text-[0.7rem] leading-[1.5] text-neutral-500">Bounded by policy. Tools: catalog.search, quotes.create, quotes.negotiate, upsell.suggest. Only tool-returned products can be proposed.</div>
             </div>
             <div className="border border-black/10 bg-white p-5">
-              <div className="font-mono text-[0.62rem] tracking-[0.12em] uppercase text-neutral-400">Buyer Agent (reference AI buyer)</div>
+              <div className="font-mono text-[0.62rem] tracking-[0.12em] uppercase text-neutral-400">External buyer agent (independent client)</div>
               <div className="mt-2 font-sans text-[0.9rem] leading-[1.55] text-[#111]">discover → research → request_quote → evaluate → pay</div>
-              <div className="mt-1 font-mono text-[0.7rem] leading-[1.5] text-neutral-500">Maintains own budget_ceiling_paise. Proves the A2A loop is machine-to-machine, not a human-driven demo.</div>
+              <div className="mt-1 font-mono text-[0.7rem] leading-[1.5] text-neutral-500">Maintains its own budget_ceiling_paise. Proves the machine-to-machine loop through the gateway; SELLABLE hosts no buyer agent.</div>
             </div>
           </div>
         </div>

@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import Engine, delete, select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -3288,7 +3288,6 @@ class ObservabilityRepository:
 
     def run_summary(self, run_id: str) -> dict[str, Any]:
         """Aggregate counters for evaluation and merchant observability."""
-        from sqlalchemy import func
 
         with Session(self._engine) as session:
             run = session.get(self._run_cls, run_id)

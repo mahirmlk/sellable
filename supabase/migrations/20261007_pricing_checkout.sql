@@ -1,4 +1,4 @@
--- Phase 2b pricing/promotions/quotes/checkout (architecture.md
+-- Phase 2b pricing/promotions/quotes/checkout (ARCHITECTURE.md
 -- §18.3, §18.4, §20, §38).
 --
 -- New tables (created by SQLAlchemy Base.metadata.create_all; this file

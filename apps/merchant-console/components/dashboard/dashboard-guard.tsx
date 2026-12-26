@@ -2,7 +2,7 @@
 
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
-import { ApiError, getStore } from "@/lib/api";
+import { ApiError, getOnboardingProgress, getStore, isDemoMode } from "@/lib/api";
 
 // Dashboard entry guard: the middleware owns the login wall (it redirects
 // anon visitors without a demo flag to /sign-in). This guard only handles
@@ -23,6 +23,21 @@ export function DashboardGuard() {
       // store goes to onboarding instead of seeing any demo data.
       try {
         await getStore();
+        if (cancelled || isDemoMode()) return;
+        // Merchant exists but the wizard was never finished → resume at the
+        // first incomplete step (UPDATE.md §2/§5) instead of landing on the
+        // dashboard. The backend returns the default first-step pointer when
+        // no progress row exists, so never-started wizards resume too. A
+        // failed progress read is ignored: pages surface backend errors
+        // themselves, and redirecting on a flaky read could loop.
+        try {
+          const progress = await getOnboardingProgress();
+          if (!cancelled && !progress.completed_steps.includes("review")) {
+            router.replace("/dashboard/onboarding");
+          }
+        } catch {
+          // Progress unknown → stay put; the dashboard renders its own errors.
+        }
       } catch (err) {
         if (cancelled) return;
         if (err instanceof ApiError && err.isOnboardingRequired) {

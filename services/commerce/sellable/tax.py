@@ -14,7 +14,6 @@ from sellable.contracts import (
     TaxBreakdown,
     TaxLine,
     TaxRate,
-    utc_now,
 )
 
 

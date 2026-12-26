@@ -16,7 +16,6 @@ import threading
 from datetime import timedelta
 import pytest
 from sqlalchemy import create_engine, text
-from sqlalchemy.pool import StaticPool
 
 from sellable.config import Settings
 from sellable.contracts import (

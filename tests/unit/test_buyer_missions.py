@@ -94,7 +94,6 @@ def mission_service(core_and_engine) -> BuyerMissionService:
 @pytest.fixture
 def payments(core_and_engine) -> PaymentService:
     core, _ = core_and_engine
-    settings = type(core).__mro__[0]  # unused; adapter built explicitly below
     from sellable.config import Settings
 
     adapter = RazorpayAdapter(

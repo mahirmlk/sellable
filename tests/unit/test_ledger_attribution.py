@@ -226,7 +226,6 @@ def test_new_records_carry_columns_end_to_end(commerce_core: CommerceCore) -> No
     from sqlalchemy import select
     from sqlalchemy.orm import Session
 
-    from sellable.ledger.database import make_engine
 
     order = _order(commerce_core, tag="columns")
     engine = commerce_core.delegation_repo._engine

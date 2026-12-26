@@ -31,7 +31,6 @@ from agents.runtime.versions import (
     SELLER_AGENT_ID,
     AgentVersion,
     VersionRegistry,
-    policy_bundle_version,
     seed_registry,
 )
 from agents.seller.intent import TurnKind, classify_buyer_message
@@ -40,8 +39,6 @@ from sellable.catalog import UnknownSkuError
 from sellable.contracts import (
     CartMandate,
     IntentMandate,
-    LedgerActor,
-    LedgerEvent,
     PolicyDecision,
     PolicyVerdict,
     Product,

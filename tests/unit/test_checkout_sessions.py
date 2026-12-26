@@ -9,7 +9,6 @@ from sqlalchemy import create_engine
 from sqlalchemy.pool import StaticPool
 
 from sellable.config import Settings
-from sellable.contracts import CheckoutSessionStatus
 from sellable.ledger.database import Base
 from sellable.main import app, get_checkout_repo
 from sellable.repositories import CheckoutSessionRepository

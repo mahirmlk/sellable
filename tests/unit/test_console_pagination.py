@@ -7,7 +7,6 @@ catalog, 1000-event insights window); explicit pages slice deterministically.
 from __future__ import annotations
 
 from datetime import timedelta
-from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient

@@ -346,7 +346,6 @@ class SandboxManager:
             return {"passed": False, "error": str(error)[:200]}
 
     def _scenario_return_refund(self, env: SandboxEnvironment) -> dict:
-        from sellable.contracts import OrderStatus
 
         purchase = self._scenario_purchase(env, succeed=True)
         if not purchase.get("passed"):

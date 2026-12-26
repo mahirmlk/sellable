@@ -4,14 +4,12 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-import pytest
 from sqlalchemy import create_engine
 
 from sellable.contracts import CartItem, CartMandate, IntentMandate, PolicyVerdict, utc_now
 from sellable.core import CommerceCore
 from sellable.ledger.database import Base
 from sellable.ledger.service import LedgerRepository
-from sellable.policy import PolicyEngine
 
 
 def run() -> dict:

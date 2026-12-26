@@ -163,20 +163,27 @@ def _seller_status(llm: dict[str, object], seller_agent: Any) -> dict[str, objec
 
 
 def _buyer_status(buyer_agent: Any, gateway: Any) -> dict[str, object]:
+    """External buyer-agent surface. SELLABLE hosts no Buyer Agent
+    (target architecture §7): buyer agents are independent clients of the
+    Agent Gateway. This entry reports whether the gateway surface they
+    authenticate through is configured — never a hosted buyer runtime.
+    The ``buyer_agent`` payload key is retained for client compatibility.
+    """
     if buyer_agent is None or gateway is None:
-        return {"status": "offline", "state": "ERROR", "detail": "Buyer Agent runtime is not available."}
+        return {"status": "offline", "state": "ERROR", "mode": "external", "detail": "Agent Gateway is not available for external buyer agents."}
     auth_ok = bool(settings.agent_api_key_hashes) or settings.environment != "production"
     if not auth_ok:
         return {
             "status": "unconfigured",
             "state": "UNCONFIGURED",
-            "detail": "Buyer Agent runtime is ready but no buyer API key hashes are configured (BUYER_AGENT_API_KEY_HASH).",
+            "mode": "external",
+            "detail": "External buyer agents authenticate through the gateway, but no agent API key hashes are configured (BUYER_AGENT_API_KEY_HASH). SELLABLE hosts no buyer agent.",
         }
     return {
         "status": "online",
         "state": "CONNECTED",
-        "mode": "a2a",
-        "detail": "Buyer Agent runtime and gateway are available; buyer credentials configured.",
+        "mode": "external",
+        "detail": "External buyer agents reach this merchant through the Agent Gateway; no buyer agent is hosted in-core.",
     }
 
 

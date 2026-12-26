@@ -401,3 +401,32 @@ The update is complete when all of the following are true:
 - OpenAI Agentic Checkout Specification: https://developers.openai.com/commerce/specs/checkout
 
 These references inform the proposed integration direction. The implementation must follow the protocol specification versions and provider requirements selected at build time.
+
+---
+
+## 14. Implementation Status (audited against this codebase)
+
+Verified by code inspection plus the full test suite, eval scenarios,
+frontend typecheck/lint/build, and the ruff errors-only gate.
+
+| Milestone | Status | Evidence |
+|---|---|---|
+| A — Access and routing | Implemented | Supabase SSR client/server/middleware (`lib/supabase/`, `proxy.ts`); `/sign-in`, `/sign-up`, `/forgot-password`, `/reset-password`, `/auth/callback`; `Open Console` targets `/dashboard`, which the proxy gates (anon → sign-in, demo cookie → demo, session → dashboard/onboarding). Auth project settings shipped in `supabase/config.toml` (apply with `supabase config push`). |
+| B — Shared onboarding | Implemented | One 7-step wizard (`app/dashboard/onboarding`, `lib/onboarding.ts`); production persists via `GET/PUT /console/onboarding/progress`, pre-merchant steps use a production-local slot until the store step creates the merchant; dashboard guard resumes an unfinished wizard. Readiness is computed server-side, never implied by finishing the wizard. |
+| C — Realistic Demo Mode | Implemented | Isolated adapter (`lib/demo/adapter.ts`) over curated `fixtures.json` + local overlay; no network calls; persistent DEMO MODE indicator (topbar, onboarding); reset from auth shell and account menu. `tests/unit/test_demo_isolation.py` proves no production mutation. |
+| D — Backend reliability and Settings | Implemented | Health/readiness endpoints; policy errors classified as network/auth/403/404/onboarding/default with trace IDs (`use-system-status.ts`, settings page); Save disabled while policy state is unknown; no fake-policy fallback in real mode. |
+| E — External-agent sandbox transaction | Implemented | Canonical REST + UCP + remote MCP over one commerce core; ACP scaffold behind `SELLABLE_ACP_ENABLED`; sandbox purchase flow covered by `test_external_agent_sandbox_flow.py` and eval scenarios. No internal Buyer Agent on the commerce path (the retained reference buyer in `agents/buyer/` is a deprecated external test client; status reporting labels external agents as gateway clients). |
+| F — Live merchant readiness | Machinery implemented; operation pending | Readiness checks, staged onboarding lifecycle, sandbox/production credential separation, and test-mode-only payment providers are in code. **Operational remainder:** configure at least one real merchant/product with live payment, fulfillment, and compliance checks, then apply the Supabase and deployment configuration below. |
+
+### Shipment remainders (operational, not code)
+
+1. Apply `supabase/config.toml` to the hosted project (`supabase config push`).
+2. Commit the production deploy files (Cloudflare Worker/containers,
+   `wrangler.jsonc`, root `package.json`, `services/commerce/sellable/serve.py`,
+   hash-locked `requirements/`) — CI and deployment reference them, and the
+   hash-locked requirements path must be wired into CI/Dockerfile or removed
+   so exactly one install path is canonical.
+3. Verify the Docker image build in CI (the container job needs a Docker
+   daemon; local verification was limited to a `wrangler deploy --dry-run`
+   attempt blocked on the absent daemon).
+4. Complete Milestone F with a real merchant before enabling live checkout.

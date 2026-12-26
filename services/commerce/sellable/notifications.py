@@ -191,7 +191,7 @@ def post_json(
             require_https=not settings.is_dev_environment,
         ) as response:
             return int(response.status or 200)
-    except Exception as error:  # noqa: BLE001 — delivery failure is data
+    except Exception:  # noqa: BLE001 — delivery failure is data
         # URL-bearing transport errors can include merchant query tokens.
         # Keep the persisted dispatch error intentionally generic.
         raise RuntimeError("webhook delivery failed") from None

@@ -109,7 +109,7 @@ The platform separates into five planes. Agents talk at the top; money moves at 
 
 ![Merchant Console Dashboard](docs/images/05-merchant-console-dashboard.png)
 
-The authoritative architecture reference is [architecture.md](architecture.md).
+The authoritative architecture reference is [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ---
 
@@ -463,7 +463,7 @@ python -m pytest
 
 | Document | Description |
 |---|---|
-| [architecture.md](architecture.md) | Canonical architecture reference, release boundary, and implementation roadmap |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Canonical architecture reference, release boundary, and implementation roadmap |
 | [AGENT_INTEGRATION.md](docs/AGENT_INTEGRATION.md) | External agent integration (auth, delegation, protocols) |
 | [CONNECTORS.md](docs/CONNECTORS.md) | Connectors, carriers, and payment providers |
 | [API.md](docs/API.md) | Full API reference with examples |

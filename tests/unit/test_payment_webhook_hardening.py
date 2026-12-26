@@ -865,7 +865,7 @@ def test_full_refund_calls_provider_and_settles(core_and_engine) -> None:
 
     assert len(client.payment.calls) == 1
     payment_id, data = client.payment.calls[0]
-    assert payment_id == f"pay_idem_hardening_rf_01"
+    assert payment_id == "pay_idem_hardening_rf_01"
     assert data["amount"] == ORDER_TOTAL
     assert data["_headers"]["X-Refund-Idempotency"].startswith("rfnd_")
     assert result["provider_refund_id"] == "rfnd_test_0001"

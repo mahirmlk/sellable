@@ -15,7 +15,6 @@ from agents.buyer.policies import BuyerPolicy
 from agents.llm.adapters.base import reply_amounts_known, reply_skus_known
 from sellable.agents.buyer import BuyerAction, BuyerAgent
 from sellable.agents.seller import SellerAction, SellerAgent, SellerRequest
-from sellable.catalog import CatalogService
 from sellable.contracts import (
     BuyerMission,
     CartItem,

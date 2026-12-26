@@ -23,7 +23,6 @@ from sellable.contracts import (
     RefundRequest,
     ReturnRequest,
     SupportCase,
-    SupportCategory,
 )
 from sellable.core import CommerceCore
 

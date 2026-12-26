@@ -1,0 +1,29 @@
+# SELLABLE — Supabase project configuration (UPDATE.md §3).
+#
+# This file is the shipped source of truth for Auth providers and
+# redirect URLs. Apply to the hosted project with:
+#
+#   supabase link --project-ref cptkhacsfmycjxxbufkx
+#   supabase config push
+#
+# Baseline provider is email/password with confirmation (matches the
+# merchant console: /sign-up, /sign-in, /forgot-password, /auth/callback,
+# /reset-password). No OAuth providers are claimed here because the
+# console implements email/password only — add a provider block only
+# together with the matching console flow.
+
+project_id = "sellable"
+
+[auth]
+enabled = true
+site_url = "https://sellable.shop"
+additional_redirect_urls = [
+  "https://www.sellable.shop/auth/callback",
+  "http://localhost:3000/auth/callback",
+  "http://127.0.0.1:3000/auth/callback",
+]
+enable_signup = true
+
+[auth.email]
+enable_signup = true
+enable_confirmations = true

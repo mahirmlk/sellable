@@ -41,6 +41,11 @@ pythonpath = ["services/commerce", "."]
 # pytest. There must be exactly one `agents` tree (see CI single-tree check).
 addopts = "-p no:cacheprovider"
 
+[tool.ruff.lint]
+# Shipment gate (CI): syntax errors and name errors only — undefined names,
+# unused imports/variables, redefinitions. Style rules stay out of the gate.
+select = ["E9", "F"]
+
 [tool.setuptools.packages.find]
 where = ["services/commerce"]
 include = ["sellable*"]

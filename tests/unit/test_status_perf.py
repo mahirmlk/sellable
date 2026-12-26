@@ -108,7 +108,6 @@ def test_cached_jwks_avoids_network(jwks_module, prod_settings) -> None:
 
 
 def _es256_token_and_jwks():
-    from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.asymmetric import ec
     import jwt as pyjwt
 

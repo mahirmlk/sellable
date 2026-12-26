@@ -14,11 +14,9 @@ from sqlalchemy.pool import StaticPool
 
 from sellable.connectors.base import ConnectorConfig, ConnectorError
 from sellable.connectors.rest import RestConnector
-from sellable.connectors.service import ConnectorService
 from sellable.core import CommerceCore
 from sellable.ledger.database import Base
 from sellable.ledger.service import LedgerRepository
-from sellable.repositories import CatalogRepository, ConnectorRepository
 
 
 SOURCE_PRODUCTS = [

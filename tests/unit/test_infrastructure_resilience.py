@@ -64,7 +64,6 @@ def test_breaker_probe_failure_reopens() -> None:
 
 
 def test_payment_provider_breaker_present(commerce_core: CommerceCore) -> None:
-    from sellable.config import Settings
     from sellable.main import payment_service
 
     assert payment_service.provider_breaker.name.startswith("payment:")

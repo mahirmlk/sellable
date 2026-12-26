@@ -14,7 +14,6 @@ from sellable.contracts import (
     CartItem,
     CartMandate,
     IntentMandate,
-    ShippingMethod,
     utc_now,
 )
 from sellable.core import CommerceCore

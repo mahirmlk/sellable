@@ -50,10 +50,8 @@ from sellable.core import CommerceCore
 from sellable.ledger.database import Base
 from sellable.ledger.service import LedgerRepository
 from sellable.payments.service import PaymentService, UnknownProviderOrderError
-from sellable.payments.razorpay import RazorpayAdapter
 
 from test_payments import (
-    razorpay_adapter,
     payment_link_paid_payload,
     razorpay_adapter,
     signed_webhook,

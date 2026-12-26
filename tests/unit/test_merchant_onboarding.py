@@ -260,7 +260,6 @@ def test_cross_merchant_order_isolation(isolated_env):
     affordable = [p for p in demo_catalog if p.price_paise <= 300000]
     assert affordable, "demo catalog must contain policy-allowed products"
     product = affordable[0]
-    from sellable.contracts import CartItem, CartMandate
 
     cart = CartMandate(
         mandate_id="cm_test_1",
@@ -317,7 +316,6 @@ def test_onboarding_requires_authentication(isolated_env):
 def test_console_buyer_run_scopes_to_merchant(isolated_env):
     """The console buyer-mission endpoint runs against the caller's own store."""
     from datetime import datetime, timedelta, timezone as tz
-    from uuid import uuid4 as _uuid4
 
     client, engine, registry = isolated_env
     user = AuthenticatedUser(auth_user_id=f"usr_{uuid4().hex[:10]}")

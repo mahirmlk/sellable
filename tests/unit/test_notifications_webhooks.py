@@ -25,7 +25,6 @@ from sellable.notifications import (
 )
 from sellable.repositories import (
     NotificationRepository,
-    OutboxRepository,
     WebhookRepository,
 )
 
@@ -189,7 +188,6 @@ def test_carrier_webhook_route(monkeypatch, tmp_path) -> None:
         CartItem,
         CartMandate,
         IntentMandate,
-        ShippingMethod,
     )
     from sellable.ledger import database as ledger_database
     from sellable.registry import DEMO_MERCHANT_ID, MerchantRegistry

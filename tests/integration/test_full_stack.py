@@ -7,12 +7,11 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.pool import StaticPool
 
-from sellable.config import Settings
 from sellable.contracts import IntentMandate, utc_now
 from sellable.core import CommerceCore
 from sellable.ledger.database import Base
 from sellable.ledger.service import LedgerRepository
-from sellable.main import app, get_agent_gateway, get_seller_agent
+from sellable.main import app, get_agent_gateway
 from sellable.agents.seller import SellerAgent, SellerRequest
 from sellable.gateway import AgentGateway
 

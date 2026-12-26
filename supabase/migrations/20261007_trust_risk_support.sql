@@ -1,4 +1,4 @@
--- Phase 3 trust + risk + support cases (architecture.md
+-- Phase 3 trust + risk + support cases (ARCHITECTURE.md
 -- §24, §26, §32, §38).
 --
 -- New tables (created by SQLAlchemy Base.metadata.create_all; this file

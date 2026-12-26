@@ -31,13 +31,10 @@ from agents.runtime.versions import (
     CUSTOMER_SERVICE_AGENT_ID,
     AgentVersion,
     VersionRegistry,
-    policy_bundle_version,
     seed_registry,
 )
 from sellable.contracts import (
-    Order,
     StrictModel,
-    SupportCasePriority,
     SupportCategory,
 )
 from sellable.core import CommerceCore
@@ -471,7 +468,6 @@ class CustomerServiceAgent:
         auth = AuthResult(
             request.customer_id, CustomerAuthTier(state["auth_tier"]), "graph"
         )
-        trace_id = state["trace_id"]
         tool_calls = list(state["tool_calls"])
         try:
             if hint in (

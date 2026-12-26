@@ -72,7 +72,7 @@ function AccountMenu({ store, fallback }: { store: StoreInfo | null; fallback: s
             className="shrink-0 inline-flex items-center rounded-full bg-ink px-2 py-0.5 text-[10px] font-bold tracking-[0.1em] text-white"
             title="Demo Mode: sample data only. Nothing here touches live merchant data."
           >
-            DEMO
+            DEMO MODE
           </span>
         )}
         <ChevronDown size={14} aria-hidden className="shrink-0 text-faint" />
