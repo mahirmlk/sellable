@@ -152,6 +152,22 @@ export class SellableBackend extends DurableObject {
   }
 }
 
+// Hostname guard (defense in depth behind the wrangler custom-domain
+// route): production traffic must arrive on the declared API host even if
+// a generated workers.dev/preview route is ever re-enabled. Staging
+// deployments override with WORKER_ALLOWED_HOSTS=<their hostname>.
+const PRODUCTION_HOSTS = new Set(["api.sellable.shop"]);
+
+function allowedHosts(env) {
+  if (typeof env.WORKER_ALLOWED_HOSTS === "string") {
+    const configured = env.WORKER_ALLOWED_HOSTS.split(",")
+      .map((host) => host.trim().toLowerCase())
+      .filter(Boolean);
+    if (configured.length > 0) return new Set(configured);
+  }
+  return PRODUCTION_HOSTS;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -159,13 +175,26 @@ export default {
       typeof env.SELLABLE_ENVIRONMENT === "string"
         ? env.SELLABLE_ENVIRONMENT
         : "production";
-    if (
-      !["development", "test"].includes(environment) &&
-      url.protocol !== "https:"
-    ) {
+    const isLocalEnvironment = ["development", "test"].includes(environment);
+    if (!isLocalEnvironment && url.protocol !== "https:") {
       return new Response("HTTPS is required", { status: 400 });
     }
-    return backendStub(env).fetch(request);
+    if (
+      !isLocalEnvironment &&
+      !allowedHosts(env).has(url.hostname.toLowerCase())
+    ) {
+      return new Response("Unknown host", { status: 403 });
+    }
+    const response = await backendStub(env).fetch(request);
+    // The backend serves JSON (plus machine-readable discovery docs);
+    // pin MIME sniffing off and default API responses to no-store unless
+    // the backend set an explicit cache policy (e.g. SSE no-cache).
+    const secured = new Response(response.body, response);
+    secured.headers.set("x-content-type-options", "nosniff");
+    if (!secured.headers.has("cache-control")) {
+      secured.headers.set("cache-control", "no-store");
+    }
+    return secured;
   },
 
   async scheduled(_controller, env, context) {

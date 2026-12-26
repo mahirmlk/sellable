@@ -52,6 +52,7 @@
     "PAYMENT_PROVIDER": "razorpay",
     "LLM_PROVIDER": "mock",
     "LLM_TEMPERATURE": "0",
-    "CORS_ORIGINS": "https://sellable.shop,https://www.sellable.shop"
+    "CORS_ORIGINS": "https://sellable.shop,https://www.sellable.shop",
+    "WORKER_ALLOWED_HOSTS": "api.sellable.shop"
   }
 }

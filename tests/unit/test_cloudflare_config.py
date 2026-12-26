@@ -45,3 +45,28 @@ def test_production_worker_does_not_check_in_deployment_secrets() -> None:
     }
 
     assert secret_names.isdisjoint(checked_in_vars)
+
+
+def test_production_worker_declares_its_allowed_host() -> None:
+    config = json.loads(
+        (_REPOSITORY_ROOT / "wrangler.jsonc").read_text(encoding="utf-8")
+    )
+
+    # Non-secret routing declaration consumed by the Worker's hostname
+    # guard; staging deployments override it with their own hostname.
+    assert config["vars"]["WORKER_ALLOWED_HOSTS"] == "api.sellable.shop"
+
+
+def test_worker_enforces_hostname_guard_and_response_headers() -> None:
+    worker = (_REPOSITORY_ROOT / "cloudflare" / "worker.js").read_text(
+        encoding="utf-8"
+    )
+
+    # Defense in depth behind the wrangler custom-domain route: unknown
+    # production hosts are refused before the backend container is hit.
+    assert "WORKER_ALLOWED_HOSTS" in worker
+    assert '"api.sellable.shop"' in worker
+    assert "Unknown host" in worker
+    # API responses pin MIME sniffing off and default to no-store.
+    assert "x-content-type-options" in worker
+    assert "no-store" in worker

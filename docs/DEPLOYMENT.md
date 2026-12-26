@@ -246,7 +246,9 @@ The production Wrangler configuration already binds `api.sellable.shop` as
 its custom domain and disables generated `workers.dev` and preview URLs. Verify
 the route and HTTPS readiness before pointing Vercel and Razorpay Test Mode at
 `https://api.sellable.shop`. The isolated staging Worker intentionally retains
-its own `workers.dev` URL. After the Cloudflare API has passed health checks,
+its own `workers.dev` URL (deploy it with
+`WORKER_ALLOWED_HOSTS` set to that staging hostname, since the Worker
+refuses production traffic on undeclared hosts). After the Cloudflare API has passed health checks,
 retire or disable any old Vercel project that served the Python backend; keep
 the Merchant Console project live.
 
