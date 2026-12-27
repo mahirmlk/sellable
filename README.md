@@ -10,6 +10,12 @@
 
 <br/>
 
+<a href="docs/media/sellable-launch.mp4"><img src="docs/media/sellable-launch-poster.png" alt="Watch the SELLABLE launch film: catalog, agents, policy, consent, payment, and ledger" width="900" /></a>
+
+[Watch or download the launch film](docs/media/sellable-launch.mp4)
+
+<br/>
+
 [![CI](https://github.com/mahirmlk/sellable/actions/workflows/ci.yml/badge.svg)](https://github.com/mahirmlk/sellable/actions)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-3776AB.svg?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688.svg?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
