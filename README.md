@@ -1,18 +1,12 @@
 <div align="center">
 
-<img src="apps/merchant-console/public/sellable-logo.png" alt="SELLABLE" width="320" />
+<a href="docs/media/sellable-launch.mp4"><img src="docs/media/sellable-launch-poster.png" alt="Watch the SELLABLE launch film — Who approves the lamp?" width="100%" /></a>
 
-<br/>
+[Watch the film](docs/media/sellable-launch.mp4) · [Download MP4](docs/media/sellable-launch.mp4?raw=true)
 
 ### Agentic Commerce Platform for Merchants
 
 **Your shop gets two agents: a Seller Agent that quotes from your catalog and a Service Agent that looks after orders. Outside shopping agents connect as guests. Policy checks each cart, consent locks each payment, and the ledger records each step.**
-
-<br/>
-
-<a href="docs/media/sellable-launch.mp4"><img src="docs/media/sellable-launch-poster.png" alt="Watch the SELLABLE launch film: catalog, agents, policy, consent, payment, and ledger" width="900" /></a>
-
-[Watch or download the launch film](docs/media/sellable-launch.mp4)
 
 <br/>
 
